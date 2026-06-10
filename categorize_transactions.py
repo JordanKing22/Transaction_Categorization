@@ -6,10 +6,12 @@ Pipeline overview (see process_workbook for the orchestration):
      me2n / contract-pricing workbooks (the ``load_*`` functions).
   2. Build lookup indexes for fast matching (the ``prepare_*`` functions).
   3. Match each transaction row to HASP lines (``match_transaction``).
-  4. Enrich rows with SAP me2n per-PO / per-line data (``build_sap_fields``)
-     and contract pricing (``enrich_with_contract_pricing``).
+  4. Enrich rows with SAP me2n per-PO / per-line data (``build_sap_fields``),
+     FBL1N vendor payment data (``fbl1n_enrichment`` module, matched by
+     invoice number), and contract pricing (``enrich_with_contract_pricing``).
   5. Assign a category + reason to each row (``categorize_row``) and build
-     output comments for Paid / Payment Pending rows.
+     output comments for Paid / Payment Pending rows (Paid comments include
+     FBL1N clearing dates and amounts when available).
   6. Write everything to a multi-sheet Excel workbook.
 """
 from __future__ import annotations
@@ -277,6 +279,12 @@ def norm_invoice_key(value) -> str:
     s = norm_text(value)
     return re.sub(r"[^A-Z0-9]", "", s)
 
+def invoice_match_key(value) -> str:
+    """Cross-source invoice match key: drop the Excel '.0' float artifact
+    first (so a numeric '12345.0' becomes '12345', not '123450'), then keep
+    only A-Z0-9 so 'INV-001', 'inv 001', and 'INV001' all agree."""
+    return norm_invoice_key(strip_excel_float_suffix(norm_text(value)))
+
 def is_trueish(value) -> bool:
     if pd.isna(value):
         return False
@@ -457,7 +465,9 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
 
     Returns (normalized df, raw df, resolved sheet name)."""
     if tx_sheet is None:
-        candidates = [s for s in xl.sheet_names if s.strip().upper() != "HASP"]
+        # Skip the other known data sheets that may live in the same workbook.
+        reserved = {"HASP", "ME2N", "FBL1N"}
+        candidates = [s for s in xl.sheet_names if s.strip().upper() not in reserved]
         if not candidates:
             raise ValueError("Could not find a transaction sheet. Pass --tx-sheet.")
         tx_sheet = candidates[0]
@@ -491,6 +501,7 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
 
     out["UOM_norm"] = out["UOM"].map(norm_uom)
     out["InvoiceNo_norm"] = out["Invoice No"].map(norm_text)
+    out["InvoiceKey_norm"] = out["Invoice No"].map(invoice_match_key)
 
     out["PO Normalization Changed"] = out["PO Raw Text"] != out["PO_norm"]
     return out, raw, tx_sheet
@@ -1417,10 +1428,17 @@ def build_h12_paid_comment(row: pd.Series) -> str:
     paid_date_text = paid_date if str(paid_date).strip() else "UNKNOWN DATE"
     ref_text = format_id_list(row.get("HASP Reference Numbers", "")) or "UNKNOWN REFERENCE"
     clearing_text = format_id_list(row.get("HASP Clearing Numbers", "")) or "UNKNOWN CLEARING NUMBER"
-    return (
+    comment = (
         f"{TODAY_MMDD}: PAID. PO {po} paid {format_currency_list(amount)} "
         f"via reference {ref_text} on {paid_date_text} via Clearing Number {clearing_text}"
     )
+    # Append actual payment details when the invoice matched a cleared FBL1N line
+    fbl1n_dates = str(row.get("FBL1N Clearing Dates", "") or "").strip()
+    if is_trueish(row.get("FBL1N Match Found")) and fbl1n_dates:
+        fbl1n_amounts = str(row.get("FBL1N Amounts Paid", "") or "").strip()
+        amount_text = f" of {fbl1n_amounts}" if fbl1n_amounts else ""
+        comment += f"; FBL1N confirms payment{amount_text} cleared on {fbl1n_dates}"
+    return comment
 
 def build_h13_pending_comment(row: pd.Series) -> str:
     """
@@ -1446,7 +1464,8 @@ def build_h13_pending_comment(row: pd.Series) -> str:
 # -----------------------------
 # Build summaries
 # -----------------------------
-def build_run_summary(result_df: pd.DataFrame, hasp: pd.DataFrame, contract_loaded: bool, me2n_loaded: bool, me2n_idx: Optional[pd.DataFrame]) -> pd.DataFrame:
+def build_run_summary(result_df: pd.DataFrame, hasp: pd.DataFrame, contract_loaded: bool, me2n_loaded: bool, me2n_idx: Optional[pd.DataFrame],
+                      fbl1n_loaded: bool = False, fbl1n_index: Optional[dict] = None) -> pd.DataFrame:
     tx_norm_changed = int(result_df["PO Normalization Changed"].fillna(False).sum())
     tx_recovered = int(result_df["PO Match Recovered By Normalization"].fillna(False).sum())
     hasp_norm_changed = int(hasp["PO Normalization Changed"].fillna(False).sum())
@@ -1464,6 +1483,16 @@ def build_run_summary(result_df: pd.DataFrame, hasp: pd.DataFrame, contract_load
         blankets = int(me2n_idx["sap_blank_material_all"].fillna(False).sum())
         summary_rows.append({"Metric": "me2n POs with all materials blank", "Value": blankets})
         summary_rows.append({"Metric": "me2n distinct POs", "Value": int(me2n_idx["PO_norm"].nunique())})
+
+    summary_rows.append({"Metric": "FBL1N data loaded", "Value": str(bool(fbl1n_loaded))})
+    if fbl1n_loaded:
+        summary_rows.append({"Metric": "FBL1N distinct references indexed", "Value": int(len(fbl1n_index or {}))})
+        enriched = int((
+            (result_df["Category"] == CAT_H12_PAID_NOT_OFFSET)
+            & result_df["FBL1N Match Found"].fillna(False).astype(bool)
+            & result_df["FBL1N Clearing Dates"].fillna("").astype(str).str.strip().ne("")
+        ).sum())
+        summary_rows.append({"Metric": "H12 rows enriched with FBL1N payment data", "Value": enriched})
 
     for category in SUMMARY_CATEGORIES:
         summary_rows.append({"Metric": f"Rows categorized as {category}", "Value": int((result_df["Category"] == category).sum())})
@@ -1560,7 +1589,13 @@ def process_workbook(input_file: str,
                      contract_file: Optional[str],
                      contract_sheet: Optional[str],
                      me2n_file: Optional[str],
-                     me2n_sheet: Optional[str]) -> Path:
+                     me2n_sheet: Optional[str],
+                     fbl1n_file: Optional[str] = None,
+                     fbl1n_sheet: Optional[str] = None) -> Path:
+
+    # Imported here (not at module top) to avoid a circular import:
+    # fbl1n_enrichment imports shared helpers from this module at its top level.
+    from fbl1n_enrichment import load_fbl1n_sheet, prepare_fbl1n_index, build_fbl1n_fields
 
     # --- Load sources ---
     xl = pd.ExcelFile(input_file, engine="openpyxl")
@@ -1576,6 +1611,18 @@ def process_workbook(input_file: str,
     elif "me2n" in xl.sheet_names:
         me2n_df = load_me2n_sheet(input_file, "me2n")
         me2n_loaded = me2n_df is not None and not me2n_df.empty
+
+    # FBL1N (vendor line items) can be a separate workbook, or a sheet named
+    # 'FBL1N' (any capitalization) in the input workbook
+    fbl1n_df = None
+    if fbl1n_file:
+        fbl1n_df = load_fbl1n_sheet(fbl1n_file, fbl1n_sheet)
+    else:
+        embedded_fbl1n = next((s for s in xl.sheet_names if s.strip().upper() == "FBL1N"), None)
+        if embedded_fbl1n:
+            fbl1n_df = load_fbl1n_sheet(input_file, embedded_fbl1n)
+    fbl1n_loaded = fbl1n_df is not None and not fbl1n_df.empty
+    fbl1n_index = prepare_fbl1n_index(fbl1n_df) if fbl1n_loaded else {}
 
     contract_df = load_contract_pricing(contract_file, contract_sheet)
 
@@ -1626,6 +1673,7 @@ def process_workbook(input_file: str,
             "HASP Distinct Part Count": match.hasp_distinct_part_count,
         })
         output_row.update(build_sap_fields(row, sap_po_set, me2n_by_po, me2n_rows_by_po))
+        output_row.update(build_fbl1n_fields(row.get("InvoiceKey_norm", ""), fbl1n_index))
         results.append(output_row)
 
     result_df = pd.DataFrame(results)
@@ -1658,7 +1706,8 @@ def process_workbook(input_file: str,
         .sort_values(["Category", "Count"], ascending=[True, False])
     )
 
-    run_summary = build_run_summary(result_df, hasp, contract_df is not None, me2n_loaded, me2n_idx)
+    run_summary = build_run_summary(result_df, hasp, contract_df is not None, me2n_loaded, me2n_idx,
+                                    fbl1n_loaded, fbl1n_index)
 
     # --- Write output workbook ---
     if output_file is None:
@@ -1675,6 +1724,8 @@ def process_workbook(input_file: str,
             contract_df.to_excel(writer, index=False, sheet_name="Contract_Pricing_Normalized")
         if me2n_df is not None:
             me2n_df.to_excel(writer, index=False, sheet_name="me2n_Normalized")
+        if fbl1n_df is not None:
+            fbl1n_df.to_excel(writer, index=False, sheet_name="FBL1N_Normalized")
 
     return Path(output_file)
 
@@ -1694,6 +1745,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--contract-sheet", default=None, help="Optional contract pricing sheet name.")
     parser.add_argument("--me2n-file", default=None, help="Optional me2n SAP export workbook path")
     parser.add_argument("--me2n-sheet", default=None, help="Optional me2n sheet name")
+    parser.add_argument("--fbl1n-file", default=None, help="Optional FBL1N SAP vendor line items export workbook path")
+    parser.add_argument("--fbl1n-sheet", default=None, help="Optional FBL1N sheet name")
     return parser
 
 def main() -> None:
@@ -1708,6 +1761,8 @@ def main() -> None:
         args.contract_sheet,
         args.me2n_file,
         args.me2n_sheet,
+        args.fbl1n_file,
+        args.fbl1n_sheet,
     )
     print(f"Done. Wrote: {output_path}")
 
