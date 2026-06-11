@@ -29,6 +29,9 @@ from categorize_transactions import (
     format_currency_list,
 )
 
+# =============================================================================
+# CONSTANTS
+# =============================================================================
 # Columns always present in the output, so the Categorized sheet schema is
 # stable whether or not an FBL1N report was supplied.
 FBL1N_NO_MATCH_FIELDS: Dict[str, Any] = {
@@ -40,6 +43,9 @@ FBL1N_NO_MATCH_FIELDS: Dict[str, Any] = {
 }
 
 
+# =============================================================================
+# DATA ACCESS LAYER — FBL1N Excel loader (swap this for a SQL query later)
+# =============================================================================
 def load_fbl1n_sheet(fbl1n_file: Optional[str], fbl1n_sheet: Optional[str]) -> Optional[pd.DataFrame]:
     """
     Load a standard SAP FBL1N (vendor line items) export. Columns are picked
@@ -47,6 +53,13 @@ def load_fbl1n_sheet(fbl1n_file: Optional[str], fbl1n_sheet: Optional[str]) -> O
     export layouts vary (same approach as the me2n loader). Expected headers:
     Reference, Clearing Date, Amount in local currency, Document Number,
     Document Type, Document Date, Posting Date, Clearing Document.
+
+    A SQL replacement must return a DataFrame with those columns plus:
+      _fbl1n_row (source row number),
+      Reference_key (invoice_match_key of Reference — the join key),
+      Clearing Date / Document Date / Posting Date (datetime),
+      Amount in local currency (float),
+      Clearing Document_norm / Document Number_norm (text minus Excel '.0').
     """
     if not fbl1n_file:
         return None
@@ -88,6 +101,9 @@ def load_fbl1n_sheet(fbl1n_file: Optional[str], fbl1n_sheet: Optional[str]) -> O
     return out
 
 
+# =============================================================================
+# LOOKUP INDEX (payment summary per invoice reference)
+# =============================================================================
 def prepare_fbl1n_index(fbl1n: Optional[pd.DataFrame]) -> Dict[str, Dict[str, Any]]:
     """
     Summarize FBL1N lines per normalized invoice reference.
@@ -118,6 +134,9 @@ def prepare_fbl1n_index(fbl1n: Optional[pd.DataFrame]) -> Dict[str, Dict[str, An
     return index
 
 
+# =============================================================================
+# PER-ROW OUTPUT FIELDS
+# =============================================================================
 def build_fbl1n_fields(invoice_key: str, fbl1n_index: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     """
     Build the 'FBL1N ...' output columns for one transaction row, looked up

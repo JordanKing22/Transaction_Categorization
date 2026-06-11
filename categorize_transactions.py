@@ -16,6 +16,13 @@ Pipeline overview (see process_workbook for the orchestration):
      (``build_output_comment``; Paid comments include FBL1N clearing dates
      and amounts when available).
   6. Write everything to a multi-sheet Excel workbook.
+
+Future SQL note: all source I/O is isolated in the ``load_*`` functions
+(the DATA ACCESS LAYER section). Everything downstream consumes plain
+DataFrames with the column schemas documented in those loaders' docstrings,
+so switching to a SQL database means replacing only the loaders with
+queries returning the same columns (and, optionally, swapping the Excel
+writer block at the end of ``process_workbook`` for SQL inserts).
 """
 from __future__ import annotations
 import argparse
@@ -25,10 +32,11 @@ from pathlib import Path
 from typing import Optional, Tuple, Dict, Any
 import numpy as np
 import pandas as pd
+from openpyxl.styles import Font
 
-# -----------------------------
-# Constants & tolerances
-# -----------------------------
+# =============================================================================
+# CONSTANTS & TOLERANCES
+# =============================================================================
 PRICE_TOL = 0.01
 AMOUNT_TOL = 0.05
 QTY_TOL = 1e-9
@@ -48,21 +56,38 @@ MATCH_PO_ONLY = "PO_ONLY_FALLBACK"
 MATCH_NO_PO = "NO_PO_MATCH"
 MATCH_UNRESOLVED = "UNRESOLVED"
 
-# Category labels. NOTE: the dash characters are intentionally inconsistent
-# (en dash "–" for H11/H12, hyphen "-" elsewhere) — downstream reports match
-# on these exact strings, so do not "fix" them.
+# Category labels, with the decision rule that triggers each one (the full
+# decision tree lives in categorize_row, evaluated top to bottom).
+# NOTE: the dash characters are intentionally inconsistent (en dash "–" for
+# H11/H12, hyphen "-" elsewhere) — downstream reports match on these exact
+# strings, so do not "fix" them.
+
+# H04: invoice unit price exceeds the contract price (vendor overbilled)
 CAT_H04_INCORRECT_PRICE = "H04 - Incorrect Price"
+# H05: HASP matched but quantities disagree (partial deliveries land here)
 CAT_H05_INCORRECT_QTY = "H05 - Incorrect Quantity"
+# H06: PO not found in HASP and not found in SAP me2n
 CAT_H06_PO_ISSUE = "H06 - PO Issue"
+# H07: SAP ordered qty equals invoice qty but delivery is still open (TBD != 0)
 CAT_H07_POD_REQUESTED = "H07 - POD Requested"
+# H11 (Review): negative invoice total or AR balance (credit memo suspected)
 CAT_H11_OVERPAYMENT = "H11 – Overpayment Requires Review"
+# H11 (Additional): HASP unit price exceeds the contract price
 CAT_H11_OVERPAYMENT_ADDL = "H11 – Overpayment Requires Additional Review"
+# H12: everything lines up AND HASP shows a clearing number (paid, not offset)
 CAT_H12_PAID_NOT_OFFSET = "H12 – Paid, Not Offset"
+# H13: everything lines up but no clearing number yet (awaiting payment)
 CAT_H13_PAYMENT_PENDING = "H13 - Payment Pending"
+# H16: goods receipt complete (TBD = 0) but SAP still shows qty to be invoiced
 CAT_H16_INVOICE_REQUESTED = "H16 - Invoice Requested"
+# H18: me2n shows >2 lines all without material (true blanket/summary PO)
 CAT_H18_SUMMARY_PO = "H18 - Summary PO Needs to Move to Summary Accts"
+# H20: catch-all when no rule above applies confidently (manual review)
 CAT_H20_HONEYWELL_ACTION = "H20 - Honeywell Action Required"
+# H21: contract price above HASP price, or invoice price below contract
+#      (vendor underbilled; comment says whether the PO price is ready)
 CAT_H21_ERS_ADJUSTMENT = "H21 - ERS Adjustment"
+# H22: SAP deletion indicator 'L' on the matched line (line deleted/credited)
 CAT_H22_CREDIT_NOTE = "H22 - Credit Note Requested"
 
 # Categories counted in the Run_Summary sheet (order preserved from the
@@ -83,9 +108,10 @@ SUMMARY_CATEGORIES = [
     "REVIEW_NEEDED",
 ]
 
-# -----------------------------
-# Spreadsheet column layouts
-# -----------------------------
+# =============================================================================
+# INPUT DATA MAPPING — spreadsheet column layouts (edit the letters here
+# when a source layout changes; a SQL loader can ignore these entirely)
+# =============================================================================
 # Output column name -> Excel column letter in the source workbook.
 # To remap a source column, change the letter here.
 TX_COLUMNS = {
@@ -130,9 +156,9 @@ CONTRACT_PRICE_WINDOWS = [
     ("Contract Price 2023", pd.Timestamp("2023-01-01"), pd.Timestamp("2023-12-31")),
 ]
 
-# -----------------------------
-# Dataclasses
-# -----------------------------
+# =============================================================================
+# DATA STRUCTURES
+# =============================================================================
 @dataclass
 class MatchResult:
     found: bool
@@ -164,9 +190,9 @@ class MatchResult:
     hasp_part_norm: str = ""
     hasp_part_raw_text: str = ""
 
-# -----------------------------
-# Text / number normalization helpers
-# -----------------------------
+# =============================================================================
+# TEXT / NUMBER NORMALIZATION HELPERS
+# =============================================================================
 
 def col_letter_to_index(col_letter: str) -> int:
     """Convert an Excel column letter ('A', 'AA', ...) to a 0-based index."""
@@ -312,9 +338,9 @@ def is_trueish(value) -> bool:
         return False
     return bool(value)
 
-# -----------------------------
-# Output formatting helpers
-# -----------------------------
+# =============================================================================
+# OUTPUT FORMATTING HELPERS
+# =============================================================================
 
 def format_currency(value) -> str:
     if pd.isna(value):
@@ -400,9 +426,9 @@ def po_display(row: pd.Series) -> str:
     s = str(po).strip()
     return s if s else "UNKNOWN PO"
 
-# -----------------------------
-# Date proximity helpers (HASP receipt vs transaction invoice date)
-# -----------------------------
+# =============================================================================
+# DATE PROXIMITY HELPERS (HASP receipt date vs transaction invoice date)
+# =============================================================================
 
 def days_after_invoice(receipt_date, invoice_date) -> Optional[int]:
     """Days from invoice date to receipt date, or None if either is missing."""
@@ -448,9 +474,9 @@ def pick_line_closest_to_invoice(df: pd.DataFrame, inv_dt) -> pd.DataFrame:
     # Final fallback: first row
     return df.iloc[[0]]
 
-# -----------------------------
-# me2n helpers
-# -----------------------------
+# =============================================================================
+# ME2N (SAP PURCHASING EXPORT) HELPERS
+# =============================================================================
 def poh_cell_is_populated(value: Any) -> bool:
     """
     me2n exports sometimes embed a tiny bar chart image in the POH cell.
@@ -474,9 +500,11 @@ def normalize_sap_price(net_price: float, price_unit: float) -> float:
         return float(net_price)
     return float(net_price) / float(pu)
 
-# -----------------------------
-# Loaders (Transactions, HASP, me2n, Contract pricing)
-# -----------------------------
+# =============================================================================
+# DATA ACCESS LAYER — Excel loaders (Transactions, HASP, me2n, Contract)
+# To move to a SQL database, replace only these load_* functions with
+# queries that return DataFrames with the schemas in their docstrings.
+# =============================================================================
 def validate_po_from_excel_rule(raw_row: pd.Series) -> str:
     """
     Port of the workbook's PO-validity formula:
@@ -504,7 +532,18 @@ def validate_po_from_excel_rule(raw_row: pd.Series) -> str:
 def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
     """Load the BDSI transaction sheet and add normalized lookup columns.
 
-    Returns (normalized df, raw df, resolved sheet name)."""
+    Returns (normalized df, raw df, resolved sheet name).
+
+    A SQL replacement must return the same normalized df with columns:
+      PO, Invoice No, Invoice Date / Due Date (datetime), Part Number,
+      Qty / Unit Price / Total Invoice / AR Balance (float), UOM,
+      _source_row (source row number), PO Raw, PO Raw Text, PO Validity,
+      PO_norm (PO text minus Excel '.0'), PO_norm10 (left 10 chars,
+      separators stripped — used for SAP lookups), Part_norm,
+      Part_raw_text, UOM_norm, InvoiceNo_norm, InvoiceKey_norm
+      (invoice_match_key — used for FBL1N lookups),
+      PO Normalization Changed (bool).
+    """
     if tx_sheet is None:
         # Skip the other known data sheets that may live in the same workbook.
         reserved = {"HASP", "ME2N", "FBL1N"}
@@ -549,7 +588,17 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
 
 
 def load_hasp_sheet(xl: pd.ExcelFile, hasp_sheet: str = "HASP") -> pd.DataFrame:
-    """Load the HASP sheet and add normalized lookup columns."""
+    """Load the HASP sheet and add normalized lookup columns.
+
+    A SQL replacement must return a DataFrame with columns:
+      PO, Part Number, Qty / Unit Price / Invoice Amount (float), UOM,
+      Reference Number, Clearing Number,
+      Est. Paymt. Date / Paid Date / Receipt Date (datetime),
+      _hasp_row (source row number), PO Raw, PO Raw Text,
+      PO_norm, Part_norm, UOM_norm, Reference Number_norm,
+      Clearing Number_norm (minus Excel '.0'),
+      PO Normalization Changed (bool).
+    """
     raw = pd.read_excel(xl, sheet_name=hasp_sheet, header=0, engine="openpyxl")
 
     out = columns_by_letter(raw, HASP_COLUMNS)
@@ -584,6 +633,13 @@ def load_me2n_sheet(me2n_file: Optional[str], me2n_sheet: Optional[str]) -> Opti
     Still to be invoiced (qty/val.), Deletion Indicator, Item Category,
     Release indicator, Release Strategy, Net price, Currency, Price Unit,
     Delivery Date.
+
+    A SQL replacement must return those columns plus the normalized ones:
+      PO_norm (left-10 PO), Material_norm, Material_part_norm,
+      ShortText_norm, POH_raw, POH_populated (bool),
+      Deletion Indicator_norm, Item Category_norm, Release indicator_norm,
+      Release Strategy_norm, SAP Net Price Normalized (net price per unit),
+      with dates parsed and quantities numeric.
     """
     if not me2n_file:
         return None
@@ -646,7 +702,14 @@ def load_me2n_sheet(me2n_file: Optional[str], me2n_sheet: Optional[str]) -> Opti
 
 
 def load_contract_pricing(contract_file: Optional[str], contract_sheet: Optional[str]) -> Optional[pd.DataFrame]:
-    """Load the optional contract pricing workbook and normalize part keys."""
+    """Load the optional contract pricing workbook and normalize part keys.
+
+    A SQL replacement must return a DataFrame with columns:
+      Part Number, Contract (str, '' when missing),
+      Contract Price 2025 / 2024 / 2023 (float),
+      Part_raw_text (norm_text of part; blank-part rows dropped),
+      Part_norm (norm_part of part).
+    """
     if not contract_file:
         return None
     xl = pd.ExcelFile(contract_file, engine="openpyxl")
@@ -666,9 +729,9 @@ def load_contract_pricing(contract_file: Optional[str], contract_sheet: Optional
     out = out[~out["Part_raw_text"].eq("")].copy()
     return out
 
-# -----------------------------
-# Indexers
-# -----------------------------
+# =============================================================================
+# LOOKUP INDEXES (built once from the loaded data)
+# =============================================================================
 
 def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
     """Build the HASP lookup structures used by match_transaction:
@@ -838,9 +901,9 @@ def prepare_contract_indexes(contract_df: Optional[pd.DataFrame]) -> Optional[Di
 
     return {"by_raw": idx_raw, "by_norm": idx_norm}
 
-# -----------------------------
-# Transaction -> HASP matching
-# -----------------------------
+# =============================================================================
+# TRANSACTION -> HASP MATCHING
+# =============================================================================
 
 def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
                              row: pd.Series, norm_recovered_only: bool) -> MatchResult:
@@ -1136,9 +1199,9 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             hasp_part_raw_text=str(best_row.get("hasp_part_raw_text", "") or "") if po_only_part_norm else "",
         )
 
-# -----------------------------
-# Contract enrichment
-# -----------------------------
+# =============================================================================
+# CONTRACT PRICING ENRICHMENT
+# =============================================================================
 
 def contract_price_matches(price, price_list) -> Optional[bool]:
     if pd.isna(price) or price_list is None:
@@ -1287,9 +1350,9 @@ def enrich_with_contract_pricing(
 
     return merged
 
-# -----------------------------
-# Categorization (Mermaid branches: me2n + HASP + BDSI tx)
-# -----------------------------
+# =============================================================================
+# CATEGORIZATION — the H-category decision tree (me2n + HASP + BDSI tx)
+# =============================================================================
 
 def all_core_fields_line_up(row: pd.Series, match: MatchResult) -> bool:
     """True when qty, price (directly or via contract), and amount all agree
@@ -1378,7 +1441,9 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     sap_tbi_qty_match = row.get("SAP TBI Qty (PO+Material, InvDate Filter)")
 
     # ------------------------
-    # Credit memo / negative amounts (H11)
+    # H11 (Review) — credit memo / negative amounts.
+    # A negative invoice total or AR balance means money is flowing the
+    # wrong way; flag for overpayment review before any other rule runs.
     # ------------------------
     if (
         (not pd.isna(total) and total < 0)
@@ -1387,7 +1452,9 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         return CAT_H11_OVERPAYMENT, "Negative amount / balance or invoice naming suggests credit memo."
 
     # ------------------------
-    # PO missing in HASP? -> check SAP me2n (Mermaid Start branches)
+    # H06 — PO missing everywhere.
+    # If the PO is absent from HASP, SAP me2n is the second chance: only
+    # when it is missing there too is the PO itself the problem.
     # ------------------------
     if not match.po_found:
         if not sap_po_found_left10:
@@ -1395,31 +1462,39 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         # Else continue with SAP-driven checks below
 
     # ------------------------
-    # Blanket PO check (me2n authoritative)
+    # H18 — blanket/summary PO (me2n authoritative).
+    # More than 2 me2n lines, all without a material, marks a summary PO
+    # that belongs in summary accounts rather than line-level matching.
     # ------------------------
     if sap_blanket_true:
         return CAT_H18_SUMMARY_PO, "me2n shows multiple lines (>2) with no material; true blanket/summary PO."
 
     # ------------------------
-    # Quantity & Pricing branches (Mermaid)
+    # H05 — quantity mismatch.
+    # Checked BEFORE the POD branch on purpose: a partial delivery shows up
+    # as HASP qty != invoice qty and must be flagged as an incorrect
+    # quantity, not as a missing proof of delivery.
     # ------------------------
     if match.found and match.qty_match is False:
         return CAT_H05_INCORRECT_QTY, "Qty does not line up between BDSI data and HASP/SAP."
 
     # ------------------------
-    # POH branch (Mermaid: 'POH blank OR To Be Delivered not 0?')
-    # POD/Invoice Requested strictly by PO+Material line-level match
-    # (Document Date >= Invoice Date)
+    # H07 / H16 / H22 — SAP delivery & invoicing state.
+    # Only entered when the SAP ordered qty (PO+Material lines with
+    # Document Date >= Invoice Date) equals the invoice qty, i.e. the
+    # billing itself is consistent and only SAP follow-up is open.
     # ------------------------
     if sap_line_match_found and num_equal(sap_ord_qty_match, row.get("Qty"), QTY_TOL):
-        # POD Requested: Ordered equals BDSI Qty AND TBD != 0
+        # H07 — delivery still open (TBD != 0): goods not fully received,
+        # so proof of delivery is what is missing.
         if (not pd.isna(sap_tbd_qty_match)) and (abs(float(sap_tbd_qty_match)) > QTY_TOL):
             return (
                 CAT_H07_POD_REQUESTED,
                 "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty and open delivery (TBD) exists."
             )
 
-        # Invoice Requested: Ordered equals BDSI Qty AND TBD == 0 AND TBI != 0
+        # H16 — goods receipt complete (TBD == 0) but SAP still expects an
+        # invoice (TBI != 0): the vendor invoice has not landed in SAP yet.
         tbd_is_zero = pd.isna(sap_tbd_qty_match) or (abs(float(sap_tbd_qty_match)) <= QTY_TOL)
         tbi_not_zero = (not pd.isna(sap_tbi_qty_match)) and (abs(float(sap_tbi_qty_match)) > QTY_TOL)
         if tbd_is_zero and tbi_not_zero:
@@ -1428,10 +1503,15 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
                 "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty, GR complete (TBD=0), and 'Still to be invoiced' exists."
             )
 
-        # 'Line trashed?' — deletion indicator 'L' marks deleted/credit lines
+        # H22 — line trashed: deletion indicator 'L' marks the SAP line as
+        # deleted/credited, so a credit note must be requested instead.
         if "L" in sap_deletion_indicators:
             return CAT_H22_CREDIT_NOTE, "SAP deletion indicator 'L' present; request credit note."
 
+    # ------------------------
+    # Pricing branches (H21 / H11 additional / H04) and payment branches
+    # (H12 / H13). Only reached when the HASP quantity agrees.
+    # ------------------------
     if match.found and (match.qty_match is True):
         # Prefer date-aware contract flags when present; fall back to legacy flags
         invoice_contract_ok = (
@@ -1447,17 +1527,19 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         hasp_price = row.get("HASP Unit Price")
         contract_by_date = row.get("Contract Price (by Invoice Date)")
 
-        # --- ERS vs Incorrect based on contract-by-date vs HASP unit price ---
+        # --- H21 vs H11 based on contract-by-date vs HASP unit price ---
         if on_contract and pd.notna(hasp_price) and pd.notna(contract_by_date):
-            # ERS when contract price > HASP unit price (underbilled vs contract)
+            # H21 — contract price > HASP unit price: HASP was billed below
+            # contract (vendor underbilled), so an ERS adjustment is due.
             if (float(contract_by_date) - float(hasp_price)) > PRICE_TOL:
                 return (
                     CAT_H21_ERS_ADJUSTMENT,
                     f"Contract price ({contract_by_date:,.2f}) is higher than HASP unit price ({hasp_price:,.2f}); ERS adjustment needed."
                 )
-        # Overpayment when HASP unit price > contract price (overbilled vs contract).
-        # Note: runs even when on_contract is False; NaN comparisons are False,
-        # so rows without both prices fall through.
+        # H11 (Additional) — HASP unit price > contract price: HASP was
+        # billed above contract (vendor overbilled), review for overpayment.
+        # Note: runs even when on_contract is False; NaN comparisons are
+        # False, so rows without both prices fall through.
         if (float(hasp_price) - float(contract_by_date)) > PRICE_TOL:
             return (
                 CAT_H11_OVERPAYMENT_ADDL,
@@ -1480,38 +1562,45 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
 
             # Decide ERS vs Incorrect Price using Invoice vs Contract
             if pd.notna(inv_price) and pd.notna(effective_contract_price):
-                # Underpayment -> ERS Adjustment
+                # H21 — invoice price below contract: vendor underbilled,
+                # ERS adjustment needed.
                 if (float(effective_contract_price) - float(inv_price)) > PRICE_TOL:
                     return (
                         CAT_H21_ERS_ADJUSTMENT,
                         "Invoice unit price is below the contract price; ERS adjustment needed (vendor underbilled vs contract)."
                     )
-                # Overbilled vs contract -> Incorrect Price
+                # H04 — invoice price above contract: vendor overbilled,
+                # pricing is incorrect on the vendor side.
                 if (float(inv_price) - float(effective_contract_price)) > PRICE_TOL:
                     return (
                         CAT_H04_INCORRECT_PRICE,
                         "Invoice unit price exceeds the contract price; pricing incorrect on vendor side."
                     )
 
-        # If all core fields line up -> proceed to payment branches
+        # H12 / H13 — payment branches. Qty, price (directly or via
+        # contract), and amount all line up; the only question left is
+        # whether HASP already shows a clearing number.
         if all_core_fields_line_up(row, match):
             if has_clearing:
+                # H12 — paid per HASP, but BDSI never offset the payment.
                 return CAT_H12_PAID_NOT_OFFSET, (
                     "All information lines up and HASP shows clearing/payment details, but BDSI did not offset."
                 )
             else:
+                # H13 — clean invoice simply awaiting payment.
                 return CAT_H13_PAYMENT_PENDING, (
                     "Everything looks good with pricing, but no clearing number pulled from HASP."
                 )
 
     # ------------------------
-    # Final catch-all
+    # H20 — final catch-all: no rule above applied confidently, so the row
+    # needs manual review (the comment summarizes invoice vs HASP values).
     # ------------------------
     return CAT_H20_HONEYWELL_ACTION, f"Could not assign confidently with current rules. {match.details}"
 
-# -----------------------------
-# Output comment builders
-# -----------------------------
+# =============================================================================
+# OUTPUT COMMENT BUILDERS
+# =============================================================================
 def build_h12_paid_comment(row: pd.Series) -> str:
     """Comment for H12 (Paid, Not Offset) rows."""
     po = po_display(row)
@@ -1658,9 +1747,9 @@ def build_output_comment(category: str, row: pd.Series, reason: str = "") -> str
         f"vs HASP qty {hasp_qty} @ {hasp_price}.{detail}"
     )
 
-# -----------------------------
-# Build summaries
-# -----------------------------
+# =============================================================================
+# RUN SUMMARIES
+# =============================================================================
 def build_run_summary(result_df: pd.DataFrame, hasp: pd.DataFrame, contract_loaded: bool, me2n_loaded: bool, me2n_idx: Optional[pd.DataFrame],
                       fbl1n_loaded: bool = False, fbl1n_index: Optional[dict] = None) -> pd.DataFrame:
     tx_norm_changed = int(result_df["PO Normalization Changed"].fillna(False).sum())
@@ -1705,9 +1794,9 @@ def build_run_summary(result_df: pd.DataFrame, hasp: pd.DataFrame, contract_load
         summary_rows.append({"Metric": f"Rows categorized as {category}", "Value": int((result_df["Category"] == category).sum())})
     return pd.DataFrame(summary_rows)
 
-# -----------------------------
-# SAP (me2n) per-row enrichment
-# -----------------------------
+# =============================================================================
+# SAP (ME2N) PER-ROW ENRICHMENT
+# =============================================================================
 def build_sap_fields(row: pd.Series,
                      sap_po_set: set,
                      me2n_by_po: Dict[str, Any],
@@ -1788,9 +1877,9 @@ def match_result_from_output_row(row: pd.Series) -> MatchResult:
         hasp_part_raw_text=str(row.get("HASP Part Raw Text", "") or ""),
     )
 
-# -----------------------------
-# Main processing
-# -----------------------------
+# =============================================================================
+# MAIN PROCESSING PIPELINE
+# =============================================================================
 def process_workbook(input_file: str,
                      tx_sheet: Optional[str],
                      hasp_sheet: str,
@@ -1916,6 +2005,8 @@ def process_workbook(input_file: str,
                                     fbl1n_loaded, fbl1n_index)
 
     # --- Write output workbook ---
+    # This is the output I/O boundary: to persist results to a SQL database
+    # instead, replace this ExcelWriter block with inserts of the same frames.
     if output_file is None:
         input_path = Path(input_file)
         output_file = str(input_path.with_name(f"{input_path.stem}_categorized.xlsx"))
@@ -1933,11 +2024,17 @@ def process_workbook(input_file: str,
         if fbl1n_df is not None:
             fbl1n_df.to_excel(writer, index=False, sheet_name="FBL1N_Normalized")
 
+        # Bold the header row on every sheet (visual styling only)
+        header_font = Font(bold=True)
+        for sheet in writer.sheets.values():
+            for cell in sheet[1]:
+                cell.font = header_font
+
     return Path(output_file)
 
-# -----------------------------
-# Parser & entry point
-# -----------------------------
+# =============================================================================
+# CLI PARSER & ENTRY POINT
+# =============================================================================
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
