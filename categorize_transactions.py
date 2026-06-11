@@ -8,7 +8,9 @@ Pipeline overview (see process_workbook for the orchestration):
   3. Match each transaction row to HASP lines (``match_transaction``).
   4. Enrich rows with SAP me2n per-PO / per-line data (``build_sap_fields``),
      FBL1N vendor payment data (``fbl1n_enrichment`` module, matched by
-     invoice number), and contract pricing (``enrich_with_contract_pricing``).
+     invoice number), and contract pricing (``enrich_with_contract_pricing``,
+     keyed by the matched HASP material with transaction-part fallback for
+     rows that did not match HASP).
   5. Assign a category + reason to each row (``categorize_row``) and build
      output comments for Paid / Payment Pending rows (Paid comments include
      FBL1N clearing dates and amounts when available).
@@ -156,6 +158,10 @@ class MatchResult:
     hasp_line_count: int = 0
     hasp_blank_part_all: bool = False
     hasp_distinct_part_count: int = 0
+    # Matched HASP material, used for contract pricing lookups. Populated only
+    # when the matched lines carry exactly one distinct non-blank material.
+    hasp_part_norm: str = ""
+    hasp_part_raw_text: str = ""
 
 # -----------------------------
 # Text / number normalization helpers
@@ -253,6 +259,21 @@ def join_unique_text(values) -> str:
         seen.add(s)
         unique.append(s)
     return " & ".join(unique)
+
+def first_nonblank_norm_text(values) -> str:
+    """First value that is non-blank after norm_text, else ''. Deterministic
+    representative for a group of raw spellings of the same item."""
+    for v in values:
+        s = norm_text(v)
+        if s:
+            return s
+    return ""
+
+def sole_distinct_part(values) -> str:
+    """The single distinct non-blank value in the group, else '' (blank for
+    zero or multiple distinct values — i.e. ambiguous)."""
+    distinct = {str(x).strip() for x in pd.Series(values).fillna("") if str(x).strip()}
+    return next(iter(distinct)) if len(distinct) == 1 else ""
 
 def join_unique_dates(values) -> str:
     """Join parseable dates as unique 'mm/dd/yy' strings with ' & '."""
@@ -635,6 +656,9 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
       - grp_po_part: aggregates keyed by (PO_norm, Part_norm)
       - grp_po_only: aggregates keyed by PO_norm (fallback)
       - hasp_lines_by_po_part: raw line groups for subset matching
+
+    Both group levels also carry the matched HASP material (hasp_part_norm /
+    hasp_part_raw_text) so contract pricing can be looked up from HASP.
     """
     po_set_norm = set(hasp["PO_norm"].dropna().astype(str))
     po_set_raw_text = set(hasp["PO Raw Text"].dropna().astype(str))
@@ -656,6 +680,7 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
             hasp_paid_dates=("Paid Date", join_unique_dates),
             hasp_est_payment_dates=("Est. Paymt. Date", join_unique_dates),
             hasp_clearing_numbers=("Clearing Number_norm", join_unique_text),
+            hasp_part_raw_text=("Part Number", first_nonblank_norm_text),
         )
         .reset_index()
     )
@@ -677,6 +702,8 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
             hasp_clearing_numbers=("Clearing Number_norm", join_unique_text),
             hasp_blank_part_all=("Part_norm", lambda s: all((not str(x).strip()) for x in s.fillna(""))),
             hasp_distinct_part_count=("Part_norm", lambda s: len({str(x).strip() for x in s.fillna("") if str(x).strip()})),
+            hasp_part_norm=("Part_norm", sole_distinct_part),
+            hasp_part_raw_text=("Part Number", first_nonblank_norm_text),
         )
         .reset_index()
     )
@@ -686,7 +713,7 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
     if hasp is not None and not hasp.empty:
         cols_keep = [
             "PO_norm", "PO Raw",
-            "Part_norm",
+            "Part_norm", "Part Number",
             "Qty", "Unit Price", "Invoice Amount",
             "Receipt Date", "Paid Date", "Est. Paymt. Date", "Clearing Number", "Reference Number",
             "_hasp_row",
@@ -782,8 +809,12 @@ def prepare_contract_indexes(contract_df: Optional[pd.DataFrame]) -> Optional[Di
         grouped["Contract_Prices"] = grouped["Contract_Price_List"].apply(unique_prices)
         return grouped
 
-    idx_raw = agg_group(contract_df, "Part_raw_text")
-    idx_norm = agg_group(contract_df, "Part_norm")
+    # Drop blank keys so blank/NaN merge keys can never join (e.g. a part
+    # like '-' normalizes to '' under norm_part).
+    df_raw = contract_df[contract_df["Part_raw_text"].astype(str).str.strip().ne("")]
+    df_norm = contract_df[contract_df["Part_norm"].astype(str).str.strip().ne("")]
+    idx_raw = agg_group(df_raw, "Part_raw_text")
+    idx_norm = agg_group(df_norm, "Part_norm")
 
     return {"by_raw": idx_raw, "by_norm": idx_norm}
 
@@ -820,6 +851,10 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
     matched_raw_pos = safe_join(sel_df["PO Raw"]) if "PO Raw" in sel_df else ""
     matched_norm_pos = safe_join(sel_df["PO_norm"]) if "PO_norm" in sel_df else ""
 
+    # All lines in sel_df share one (PO_norm, Part_norm) key by construction
+    part_norm = str(sel_df["Part_norm"].iloc[0] or "") if "Part_norm" in sel_df and len(sel_df) else ""
+    part_raw_text = first_nonblank_norm_text(sel_df["Part Number"]) if "Part Number" in sel_df else ""
+
     recovered_local = bool(
         norm_recovered_only or bool(row.get("PO Normalization Changed", False))
     )
@@ -851,6 +886,8 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
         hasp_est_payment_dates=est_pay_dates,
         hasp_clearing_numbers=clearing_numbers,
         hasp_line_count=int(len(sel_df)),
+        hasp_part_norm=part_norm,
+        hasp_part_raw_text=part_raw_text,
     )
 
 
@@ -1041,11 +1078,16 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             hasp_est_payment_dates=best_row.get("hasp_est_payment_dates", ""),
             hasp_clearing_numbers=best_row.get("hasp_clearing_numbers", ""),
             hasp_line_count=int(best_row.get("hasp_line_count", 0)),
+            hasp_part_norm=str(best_row.get("Part_norm", "") or ""),
+            hasp_part_raw_text=str(best_row.get("hasp_part_raw_text", "") or ""),
         )
     else:
         reason = "PO exists in HASP after normalization, but part-level match failed. Likely part mismatch, split, or missing part number."
         if recovered:
             reason += " PO normalization likely recovered the PO match."
+        # Material only carried when the PO's HASP lines have a single
+        # distinct non-blank part; the raw text must not leak otherwise.
+        po_only_part_norm = str(best_row.get("hasp_part_norm", "") or "")
         return MatchResult(
             found=True,
             match_type=MATCH_PO_ONLY,
@@ -1070,6 +1112,8 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             hasp_line_count=int(best_row.get("hasp_line_count", 0)),
             hasp_blank_part_all=bool(best_row.get("hasp_blank_part_all", False)),
             hasp_distinct_part_count=int(best_row.get("hasp_distinct_part_count", 0)),
+            hasp_part_norm=po_only_part_norm,
+            hasp_part_raw_text=str(best_row.get("hasp_part_raw_text", "") or "") if po_only_part_norm else "",
         )
 
 # -----------------------------
@@ -1103,8 +1147,30 @@ def enrich_with_contract_pricing(
     Enrich result_df with contract pricing. Supports contract_idx returned by prepare_contract_indexes:
       {"by_raw": df, "by_norm": df}
     Prefers raw text matching first, then falls back to normalized matching.
+
+    The lookup part is the MATCHED HASP MATERIAL: rows that matched HASP use
+    the HASP part number, but only when the matched lines carry exactly one
+    distinct non-blank material (ambiguous matches get no contract data).
+    Rows with no HASP match fall back to the transaction part number.
+    The key used per row is kept in Contract_Lookup_Part_raw/_norm.
     """
     df = result_df.copy()
+
+    # Per-row contract lookup keys (always created, even without contract data)
+    def _lookup_keys(r) -> Tuple[str, str]:
+        matched = r.get("Match Type") in (MATCH_PO_PART, MATCH_PO_ONLY)
+        if matched:
+            hasp_norm = str(r.get("HASP Part Norm", "") or "").strip()
+            if hasp_norm:
+                return str(r.get("HASP Part Raw Text", "") or "").strip(), hasp_norm
+            return "", ""  # matched but ambiguous/blank material -> no lookup
+        # No HASP match: fall back to the transaction part number
+        return str(r.get("Part_raw_text", "") or "").strip(), str(r.get("Part_norm", "") or "").strip()
+
+    keys = df.apply(_lookup_keys, axis=1) if len(df) else pd.Series([], dtype=object)
+    df["Contract_Lookup_Part_raw"] = keys.map(lambda t: t[0]).replace("", np.nan) if len(df) else np.nan
+    df["Contract_Lookup_Part_norm"] = keys.map(lambda t: t[1]).replace("", np.nan) if len(df) else np.nan
+
     df["Contract IDs"] = ""
     df["Contract Prices"] = ""
     df["Contract Line Count"] = np.nan
@@ -1114,8 +1180,10 @@ def enrich_with_contract_pricing(
     df["Invoice Matches Contract Price (by Date)"] = np.nan
     df["HASP Matches Contract Price (by Date)"] = np.nan
 
-    # If no contract index, return unchanged
+    # If no contract index, return unchanged (lookup-key columns still present)
     if not contract_idx:
+        df["Contract_Lookup_Part_raw"] = df["Contract_Lookup_Part_raw"].fillna("")
+        df["Contract_Lookup_Part_norm"] = df["Contract_Lookup_Part_norm"].fillna("")
         return df
 
     idx_raw = contract_idx.get("by_raw")
@@ -1123,11 +1191,12 @@ def enrich_with_contract_pricing(
 
     merged = df
 
-    # Merge by raw part text first (preferred)
+    # Merge by raw part text first (preferred). NaN lookup keys are safe:
+    # the contract indexes contain no blank/NaN keys, so they join nothing.
     if idx_raw is not None and not idx_raw.empty:
         merged = merged.merge(
             idx_raw.add_suffix("__raw"),
-            left_on="Part_raw_text",
+            left_on="Contract_Lookup_Part_raw",
             right_on="Part_raw_text__raw",
             how="left",
         )
@@ -1136,7 +1205,7 @@ def enrich_with_contract_pricing(
     if idx_norm is not None and not idx_norm.empty:
         merged = merged.merge(
             idx_norm.add_suffix("__norm"),
-            left_on="Part_norm",
+            left_on="Contract_Lookup_Part_norm",
             right_on="Part_norm__norm",
             how="left",
         )
@@ -1188,10 +1257,13 @@ def enrich_with_contract_pricing(
         lambda r: match_by_date(r.get("HASP Unit Price"), r.get("Contract Price (by Invoice Date)")), axis=1
     )
 
-    # Drop temp columns (the suffixed ones)
+    # Drop temp columns (the suffixed ones); keep the lookup-key columns as
+    # an audit trail of which part the contract data came from.
     drop_cols = [c for c in merged.columns if c.endswith("__raw") or c.endswith("__norm")]
     if drop_cols:
         merged = merged.drop(columns=drop_cols)
+    merged["Contract_Lookup_Part_raw"] = merged["Contract_Lookup_Part_raw"].fillna("")
+    merged["Contract_Lookup_Part_norm"] = merged["Contract_Lookup_Part_norm"].fillna("")
 
     return merged
 
@@ -1484,6 +1556,16 @@ def build_run_summary(result_df: pd.DataFrame, hasp: pd.DataFrame, contract_load
         summary_rows.append({"Metric": "me2n POs with all materials blank", "Value": blankets})
         summary_rows.append({"Metric": "me2n distinct POs", "Value": int(me2n_idx["PO_norm"].nunique())})
 
+    if "Contract_Lookup_Part_norm" in result_df.columns:
+        matched_mask = result_df["Match Type"].isin([MATCH_PO_PART, MATCH_PO_ONLY])
+        lookup_key = result_df["Contract_Lookup_Part_norm"].fillna("").astype(str).str.strip()
+        summary_rows.append({"Metric": "Contract lookup via HASP material",
+                             "Value": int((matched_mask & lookup_key.ne("")).sum())})
+        summary_rows.append({"Metric": "Contract lookup skipped (ambiguous/blank HASP material)",
+                             "Value": int((matched_mask & lookup_key.eq("")).sum())})
+        summary_rows.append({"Metric": "Contract lookup via transaction part (no HASP match)",
+                             "Value": int((~matched_mask & lookup_key.ne("")).sum())})
+
     summary_rows.append({"Metric": "FBL1N data loaded", "Value": str(bool(fbl1n_loaded))})
     if fbl1n_loaded:
         summary_rows.append({"Metric": "FBL1N distinct references indexed", "Value": int(len(fbl1n_index or {}))})
@@ -1577,6 +1659,8 @@ def match_result_from_output_row(row: pd.Series) -> MatchResult:
         hasp_line_count=int(row.get("HASP Line Count", 0) or 0),
         hasp_blank_part_all=bool(row.get("HASP All Parts Blank", False)),
         hasp_distinct_part_count=int(row.get("HASP Distinct Part Count", 0) or 0),
+        hasp_part_norm=str(row.get("HASP Part Norm", "") or ""),
+        hasp_part_raw_text=str(row.get("HASP Part Raw Text", "") or ""),
     )
 
 # -----------------------------
@@ -1671,6 +1755,8 @@ def process_workbook(input_file: str,
             "HASP Line Count": match.hasp_line_count,
             "HASP All Parts Blank": match.hasp_blank_part_all,
             "HASP Distinct Part Count": match.hasp_distinct_part_count,
+            "HASP Part Norm": match.hasp_part_norm,
+            "HASP Part Raw Text": match.hasp_part_raw_text,
         })
         output_row.update(build_sap_fields(row, sap_po_set, me2n_by_po, me2n_rows_by_po))
         output_row.update(build_fbl1n_fields(row.get("InvoiceKey_norm", ""), fbl1n_index))
