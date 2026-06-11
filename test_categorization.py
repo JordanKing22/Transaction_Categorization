@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Categorization tests for the pricing and quantity branches.
+
+Covers:
+  - H21 ERS Adjustment: contract price above HASP unit price, and the
+    legacy path where the invoice price is below the contract price
+  - H04 Incorrect Price: invoice price above the contract price
+  - H11 Overpayment: negative amounts (Requires Review) and HASP price
+    above the contract price (Requires Additional Review)
+  - Tolerance boundary: price differences within PRICE_TOL must NOT
+    trigger any pricing category
+  - Partial deliveries: H05 Incorrect Quantity takes precedence over
+    H07 POD Requested whenever the HASP quantity disagrees with the
+    invoice quantity. H07 fires only when the invoice quantity equals
+    the SAP ordered quantity (and HASP, when matched) while SAP still
+    shows open delivery (Still to be delivered != 0).
+
+Run with:
+    python -m unittest test_categorization -v
+or:
+    python test_categorization.py
+"""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import pandas as pd
+
+import categorize_transactions as ct
+
+INVOICE_DATE = "2025-06-01"   # inside the 2025 contract-price window
+DUE_DATE = "2025-07-01"
+RECEIPT_DATE = "2025-06-05"   # on/after the invoice date so receipts qualify
+ME2N_DOC_DATE = "2025-06-15"  # on/after the invoice date so SAP lines qualify
+
+
+# -----------------------------
+# Synthetic workbook builders (positional layouts per TX/HASP/CONTRACT maps)
+# -----------------------------
+
+def blank_frame(n_rows: int, n_cols: int) -> pd.DataFrame:
+    frame = pd.DataFrame({i: pd.Series([None] * n_rows, dtype=object) for i in range(n_cols)})
+    frame.columns = [f"col{i}" for i in range(n_cols)]
+    return frame
+
+
+def col(letter: str) -> int:
+    return ct.col_letter_to_index(letter)
+
+
+def build_tx(rows) -> pd.DataFrame:
+    """rows: dicts with po, invoice_no, part, qty, price, total, ar (optional)."""
+    tx = blank_frame(len(rows), 22)  # through column V for the PO validity rule
+    for i, r in enumerate(rows):
+        tx.iloc[i, col("H")] = r["po"]
+        tx.iloc[i, col("J")] = r["invoice_no"]
+        tx.iloc[i, col("K")] = INVOICE_DATE
+        tx.iloc[i, col("L")] = DUE_DATE
+        tx.iloc[i, col("M")] = r["part"]
+        tx.iloc[i, col("N")] = r["qty"]
+        tx.iloc[i, col("O")] = "EA"
+        tx.iloc[i, col("Q")] = r["price"]
+        tx.iloc[i, col("R")] = r["total"]
+        tx.iloc[i, col("S")] = r.get("ar", r["total"])
+    return tx
+
+
+def build_hasp(rows) -> pd.DataFrame:
+    """rows: dicts with po, part, qty, price, amount, clearing (optional)."""
+    hasp = blank_frame(len(rows), 27)  # through column AA
+    for i, r in enumerate(rows):
+        hasp.iloc[i, col("B")] = 9000 + i               # reference number
+        hasp.iloc[i, col("F")] = r["po"]
+        hasp.iloc[i, col("H")] = r["part"]
+        hasp.iloc[i, col("I")] = r["qty"]
+        hasp.iloc[i, col("J")] = "EA"
+        hasp.iloc[i, col("L")] = r["price"]
+        hasp.iloc[i, col("M")] = r["amount"]
+        hasp.iloc[i, col("Q")] = "2025-07-15"           # est. payment date
+        hasp.iloc[i, col("AA")] = RECEIPT_DATE
+        if r.get("clearing") is not None:
+            hasp.iloc[i, col("R")] = "2025-06-20"       # paid date
+            hasp.iloc[i, col("S")] = r["clearing"]
+    return hasp
+
+
+def build_contract(rows) -> pd.DataFrame:
+    """rows: tuples of (part, contract_id, price_2025)."""
+    contract = blank_frame(len(rows), 7)  # through column G
+    for i, (part, contract_id, price_2025) in enumerate(rows):
+        contract.iloc[i, col("B")] = part
+        contract.iloc[i, col("D")] = contract_id
+        contract.iloc[i, col("E")] = price_2025
+    return contract
+
+
+def build_me2n(rows) -> pd.DataFrame:
+    """rows: dicts with po, material, ordered, tbd, tbi (optional)."""
+    return pd.DataFrame({
+        "Purchasing Document": [r["po"] for r in rows],
+        "PO history/release documentation": ["X" for _ in rows],
+        "Document Date": [ME2N_DOC_DATE for _ in rows],
+        "Item": [10 for _ in rows],
+        "Material": [r["material"] for r in rows],
+        "Short Text": ["" for _ in rows],
+        "Order Quantity": [r["ordered"] for r in rows],
+        "Still to be delivered (qty)": [r["tbd"] for r in rows],
+        "Still to be invoiced (qty)": [r.get("tbi", 0) for r in rows],
+        "Still to be invoiced (val.)": [0 for _ in rows],
+        "Deletion Indicator": ["" for _ in rows],
+        "Item Category": ["" for _ in rows],
+        "Release indicator": ["" for _ in rows],
+        "Release Strategy": ["" for _ in rows],
+        "Net price": [0 for _ in rows],
+        "Currency": ["USD" for _ in rows],
+        "Price Unit": [1 for _ in rows],
+        "Delivery Date": [ME2N_DOC_DATE for _ in rows],
+    })
+
+
+# -----------------------------
+# Scenarios (one transaction row each; invoice number is the row key)
+# -----------------------------
+
+TX_ROWS = [
+    # Pricing branches (no me2n data for these POs)
+    dict(po="A100000001", invoice_no="ERS1", part="ERS-1", qty=5, price=10.0, total=50.0),
+    dict(po="A100000002", invoice_no="OVR1", part="OVR-1", qty=5, price=10.0, total=50.0),
+    dict(po="A100000003", invoice_no="PRC1", part="PRC-1", qty=5, price=12.0, total=60.0),
+    dict(po="A100000004", invoice_no="ERS2", part="ERS-2", qty=5, price=8.0, total=40.0),
+    dict(po="A100000005", invoice_no="NEG1", part="NEG-1", qty=1, price=5.0, total=-5.0, ar=-5.0),
+    dict(po="A100000006", invoice_no="TOL1", part="TOL-1", qty=5, price=10.0, total=50.0),
+    # Quantity / delivery branches (these POs have me2n data with open TBD)
+    dict(po="A100000007", invoice_no="POD1", part="POD-1", qty=10, price=5.0, total=50.0),
+    dict(po="A100000008", invoice_no="POD2", part="POD-2", qty=10, price=5.0, total=50.0),
+    dict(po="A200000009", invoice_no="POD3", part="POD-3", qty=10, price=5.0, total=50.0),
+    dict(po="A100000010", invoice_no="POD4", part="POD-4", qty=4, price=5.0, total=20.0),
+]
+
+HASP_ROWS = [
+    dict(po="A100000001", part="ERS-1", qty=5, price=10.0, amount=50.0),
+    dict(po="A100000002", part="OVR-1", qty=5, price=10.0, amount=50.0),
+    dict(po="A100000003", part="PRC-1", qty=5, price=10.0, amount=50.0),
+    dict(po="A100000004", part="ERS-2", qty=5, price=10.0, amount=50.0),
+    dict(po="A100000006", part="TOL-1", qty=5, price=10.0, amount=50.0),
+    dict(po="A100000007", part="POD-1", qty=4, price=5.0, amount=20.0),   # partial: 4 of 10 received
+    dict(po="A100000008", part="POD-2", qty=10, price=5.0, amount=50.0),  # fully received
+    dict(po="A100000010", part="POD-4", qty=4, price=5.0, amount=20.0),   # invoice covers the partial only
+    # A100000005 (NEG1) and A200000009 (POD3) intentionally absent from HASP
+]
+
+CONTRACT_ROWS = [
+    ("ERS-1", "CT-ERS1", 12.0),    # contract above HASP price -> H21
+    ("OVR-1", "CT-OVR1", 8.0),     # HASP price above contract -> H11 additional
+    ("PRC-1", "CT-PRC1", 10.0),    # invoice above contract -> H04
+    ("ERS-2", "CT-ERS2", 10.0),    # invoice below contract -> H21 (legacy)
+    ("TOL-1", "CT-TOL1", 10.005),  # within PRICE_TOL of HASP/invoice -> no pricing category
+]
+
+ME2N_ROWS = [
+    dict(po="A100000007", material="POD-1", ordered=10, tbd=6),
+    dict(po="A100000008", material="POD-2", ordered=10, tbd=6),
+    dict(po="A200000009", material="POD-3", ordered=10, tbd=6),
+    dict(po="A100000010", material="POD-4", ordered=10, tbd=6),
+]
+
+
+class CategorizationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        tmp_path = Path(cls.tmp.name)
+        input_path = tmp_path / "input.xlsx"
+        contract_path = tmp_path / "contract.xlsx"
+        out_path = tmp_path / "out.xlsx"
+
+        with pd.ExcelWriter(input_path, engine="openpyxl") as writer:
+            build_tx(TX_ROWS).to_excel(writer, index=False, sheet_name="Transactions")
+            build_hasp(HASP_ROWS).to_excel(writer, index=False, sheet_name="HASP")
+            build_me2n(ME2N_ROWS).to_excel(writer, index=False, sheet_name="me2n")
+        with pd.ExcelWriter(contract_path, engine="openpyxl") as writer:
+            build_contract(CONTRACT_ROWS).to_excel(writer, index=False, sheet_name="Pricing")
+
+        ct.process_workbook(
+            str(input_path), None, "HASP", str(out_path),
+            str(contract_path), None, None, None,
+        )
+        cls.results = pd.read_excel(out_path, sheet_name="Categorized")
+
+    def row(self, invoice_no: str) -> pd.Series:
+        matches = self.results[self.results["Invoice No"] == invoice_no]
+        self.assertEqual(len(matches), 1, f"expected exactly one row for {invoice_no}")
+        return matches.iloc[0]
+
+    # ----- Pricing branches -----
+
+    def test_ers_when_contract_price_above_hasp_price(self):
+        """Contract 12.00 vs HASP 10.00 (invoice agrees with HASP) -> ERS."""
+        r = self.row("ERS1")
+        self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
+        self.assertIn("higher than HASP unit price", r["Reason"])
+
+    def test_ers_when_invoice_price_below_contract(self):
+        """Invoice 8.00 below contract 10.00 (HASP 10.00) -> ERS via legacy path."""
+        r = self.row("ERS2")
+        self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
+        self.assertIn("below the contract price", r["Reason"])
+
+    def test_overpayment_when_hasp_price_above_contract(self):
+        """HASP 10.00 above contract 8.00 -> Overpayment Requires Additional Review."""
+        r = self.row("OVR1")
+        self.assertEqual(r["Category"], ct.CAT_H11_OVERPAYMENT_ADDL)
+        self.assertIn("exceeds contract price", r["Reason"])
+
+    def test_incorrect_price_when_invoice_above_contract(self):
+        """Invoice 12.00 above contract 10.00 (HASP agrees with contract) -> H04."""
+        r = self.row("PRC1")
+        self.assertEqual(r["Category"], ct.CAT_H04_INCORRECT_PRICE)
+
+    def test_overpayment_review_for_negative_amounts(self):
+        """Negative invoice total / AR balance -> Overpayment Requires Review."""
+        r = self.row("NEG1")
+        self.assertEqual(r["Category"], ct.CAT_H11_OVERPAYMENT)
+
+    def test_no_pricing_category_within_tolerance(self):
+        """Contract 10.005 vs HASP/invoice 10.00 is within PRICE_TOL: no ERS,
+        no overpayment, no incorrect price — falls through to Payment Pending."""
+        r = self.row("TOL1")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+    # ----- Partial deliveries: H05 vs H07 precedence -----
+
+    def test_partial_delivery_is_incorrect_qty_not_pod(self):
+        """Invoice qty 10 but HASP received only 4 while SAP shows TBD=6:
+        the HASP qty mismatch must win -> H05, never H07."""
+        r = self.row("POD1")
+        self.assertEqual(r["Category"], ct.CAT_H05_INCORRECT_QTY)
+        self.assertNotEqual(r["Category"], ct.CAT_H07_POD_REQUESTED)
+
+    def test_pod_requested_when_qty_agrees_and_delivery_open(self):
+        """Invoice qty 10 = HASP qty 10 = SAP ordered 10 with TBD=6 -> H07."""
+        r = self.row("POD2")
+        self.assertEqual(r["Category"], ct.CAT_H07_POD_REQUESTED)
+
+    def test_pod_requested_when_po_missing_from_hasp(self):
+        """PO absent from HASP but in SAP with ordered = invoice qty and
+        TBD=6 -> H07 (no HASP qty to disagree with)."""
+        r = self.row("POD3")
+        self.assertEqual(r["Match Type"], ct.MATCH_NO_PO)
+        self.assertEqual(r["Category"], ct.CAT_H07_POD_REQUESTED)
+
+    def test_partial_invoice_fully_received_is_not_pod(self):
+        """Invoice covers only the delivered partial (qty 4 = HASP 4) while
+        SAP ordered 10 with TBD=6: neither H07 nor H05 — ordered != invoice
+        qty keeps the POD branch out, and HASP agrees on qty."""
+        r = self.row("POD4")
+        self.assertNotIn(r["Category"], (ct.CAT_H07_POD_REQUESTED, ct.CAT_H05_INCORRECT_QTY))
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
