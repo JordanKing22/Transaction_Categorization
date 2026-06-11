@@ -14,6 +14,9 @@ Covers:
     invoice quantity. H07 fires only when the invoice quantity equals
     the SAP ordered quantity (and HASP, when matched) while SAP still
     shows open delivery (Still to be delivered != 0).
+  - H22 Credit Note fires on SAP deletion indicator 'L' (not 'X')
+  - Every category produces a dated Output Comment carrying the key
+    qty/price values behind the decision
 
 Run with:
     python -m unittest test_categorization -v
@@ -97,7 +100,7 @@ def build_contract(rows) -> pd.DataFrame:
 
 
 def build_me2n(rows) -> pd.DataFrame:
-    """rows: dicts with po, material, ordered, tbd, tbi (optional)."""
+    """rows: dicts with po, material, ordered, tbd, tbi (optional), deletion (optional)."""
     return pd.DataFrame({
         "Purchasing Document": [r["po"] for r in rows],
         "PO history/release documentation": ["X" for _ in rows],
@@ -109,7 +112,7 @@ def build_me2n(rows) -> pd.DataFrame:
         "Still to be delivered (qty)": [r["tbd"] for r in rows],
         "Still to be invoiced (qty)": [r.get("tbi", 0) for r in rows],
         "Still to be invoiced (val.)": [0 for _ in rows],
-        "Deletion Indicator": ["" for _ in rows],
+        "Deletion Indicator": [r.get("deletion", "") for r in rows],
         "Item Category": ["" for _ in rows],
         "Release indicator": ["" for _ in rows],
         "Release Strategy": ["" for _ in rows],
@@ -137,6 +140,14 @@ TX_ROWS = [
     dict(po="A100000008", invoice_no="POD2", part="POD-2", qty=10, price=5.0, total=50.0),
     dict(po="A200000009", invoice_no="POD3", part="POD-3", qty=10, price=5.0, total=50.0),
     dict(po="A100000010", invoice_no="POD4", part="POD-4", qty=4, price=5.0, total=20.0),
+    # Credit note / other categories
+    dict(po="A100000011", invoice_no="CRD1", part="CRD-1", qty=5, price=5.0, total=25.0),
+    dict(po="A100000012", invoice_no="CRD2", part="CRD-2", qty=5, price=5.0, total=25.0),
+    dict(po="A100000013", invoice_no="IRQ1", part="IRQ-1", qty=5, price=5.0, total=25.0),
+    dict(po="A100000014", invoice_no="SUM1", part="SUM-1", qty=5, price=5.0, total=25.0),
+    dict(po="A300000015", invoice_no="POI1", part="POI-1", qty=1, price=1.0, total=1.0),
+    dict(po="A100000016", invoice_no="ACT1", part="ACT-1", qty=5, price=7.0, total=35.0),
+    dict(po="A100000017", invoice_no="PAY1", part="PAY-1", qty=5, price=5.0, total=25.0),
 ]
 
 HASP_ROWS = [
@@ -148,7 +159,13 @@ HASP_ROWS = [
     dict(po="A100000007", part="POD-1", qty=4, price=5.0, amount=20.0),   # partial: 4 of 10 received
     dict(po="A100000008", part="POD-2", qty=10, price=5.0, amount=50.0),  # fully received
     dict(po="A100000010", part="POD-4", qty=4, price=5.0, amount=20.0),   # invoice covers the partial only
-    # A100000005 (NEG1) and A200000009 (POD3) intentionally absent from HASP
+    dict(po="A100000011", part="CRD-1", qty=5, price=5.0, amount=25.0),
+    dict(po="A100000012", part="CRD-2", qty=5, price=5.0, amount=25.0),
+    dict(po="A100000013", part="IRQ-1", qty=5, price=5.0, amount=25.0),
+    dict(po="A100000016", part="ACT-1", qty=5, price=5.0, amount=25.0),   # price differs from invoice (7.0)
+    dict(po="A100000017", part="PAY-1", qty=5, price=5.0, amount=25.0, clearing=5100000099.0),
+    # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
+    # A300000015 (POI1) intentionally absent from HASP
 ]
 
 CONTRACT_ROWS = [
@@ -164,6 +181,16 @@ ME2N_ROWS = [
     dict(po="A100000008", material="POD-2", ordered=10, tbd=6),
     dict(po="A200000009", material="POD-3", ordered=10, tbd=6),
     dict(po="A100000010", material="POD-4", ordered=10, tbd=6),
+    # Credit note: GR + invoicing complete, line deleted with indicator 'L'
+    dict(po="A100000011", material="CRD-1", ordered=5, tbd=0, tbi=0, deletion="L"),
+    # 'X' is NOT the credit-note indicator and must not trigger H22
+    dict(po="A100000012", material="CRD-2", ordered=5, tbd=0, tbi=0, deletion="X"),
+    # Invoice requested: GR complete, still to be invoiced
+    dict(po="A100000013", material="IRQ-1", ordered=5, tbd=0, tbi=4),
+    # Summary/blanket PO: >2 lines, all without material
+    dict(po="A100000014", material="", ordered=0, tbd=0),
+    dict(po="A100000014", material="", ordered=0, tbd=0),
+    dict(po="A100000014", material="", ordered=0, tbd=0),
 ]
 
 
@@ -259,6 +286,72 @@ class CategorizationTests(unittest.TestCase):
         r = self.row("POD4")
         self.assertNotIn(r["Category"], (ct.CAT_H07_POD_REQUESTED, ct.CAT_H05_INCORRECT_QTY))
         self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+    # ----- Credit note indicator and remaining categories -----
+
+    def test_credit_note_on_deletion_indicator_l(self):
+        """SAP deletion indicator 'L' (GR and invoicing complete) -> H22."""
+        r = self.row("CRD1")
+        self.assertEqual(r["Category"], ct.CAT_H22_CREDIT_NOTE)
+        self.assertIn("deletion indicator L", r["Output Comment"])
+
+    def test_x_indicator_is_not_credit_note(self):
+        """'X' is not the credit-note deletion indicator; the row falls
+        through to the payment branch instead."""
+        r = self.row("CRD2")
+        self.assertNotEqual(r["Category"], ct.CAT_H22_CREDIT_NOTE)
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+    def test_invoice_requested_when_gr_complete_and_tbi_open(self):
+        """GR complete (TBD=0) with 4 still to be invoiced -> H16."""
+        r = self.row("IRQ1")
+        self.assertEqual(r["Category"], ct.CAT_H16_INVOICE_REQUESTED)
+        self.assertIn("4 still to be invoiced", r["Output Comment"])
+
+    def test_summary_po_with_blank_materials(self):
+        """me2n shows 3 lines with no material -> H18 summary/blanket PO."""
+        r = self.row("SUM1")
+        self.assertEqual(r["Category"], ct.CAT_H18_SUMMARY_PO)
+        self.assertIn("3 SAP lines with no material", r["Output Comment"])
+
+    def test_po_issue_when_missing_everywhere(self):
+        """PO absent from both HASP and me2n -> H06 with a PO-issue comment."""
+        r = self.row("POI1")
+        self.assertEqual(r["Category"], ct.CAT_H06_PO_ISSUE)
+        self.assertIn("not found in HASP or SAP me2n", r["Output Comment"])
+
+    def test_catch_all_gets_generic_comment(self):
+        """Price mismatch with no contract to arbitrate -> H20 with a comment
+        summarizing the invoice-vs-HASP comparison."""
+        r = self.row("ACT1")
+        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertIn("$7.00", r["Output Comment"])   # invoice price
+        self.assertIn("$5.00", r["Output Comment"])   # HASP price
+
+    def test_paid_not_offset_comment(self):
+        """Clearing number present and everything lines up -> H12 with the
+        PAID comment, clearing number rendered without '.0'."""
+        r = self.row("PAY1")
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        self.assertIn("PAID. PO A100000017", r["Output Comment"])
+        self.assertIn("5100000099", r["Output Comment"])
+        self.assertNotIn("5100000099.0", r["Output Comment"])
+
+    # ----- Output comments are populated and dynamic for every category -----
+
+    def test_every_row_has_an_output_comment(self):
+        blanks = self.results[self.results["Output Comment"].fillna("").astype(str).str.strip() == ""]
+        self.assertTrue(blanks.empty,
+                        f"rows without comments: {list(blanks['Invoice No'])}")
+
+    def test_comments_carry_key_quantities_and_prices(self):
+        self.assertIn("invoiced qty 10 vs HASP qty 4", self.row("POD1")["Output Comment"])
+        self.assertIn("10 ordered with 6 still to be delivered", self.row("POD2")["Output Comment"])
+        self.assertIn("$12.00", self.row("ERS1")["Output Comment"])    # contract price
+        self.assertIn("$10.00", self.row("ERS1")["Output Comment"])    # HASP price
+        self.assertIn("$12.00", self.row("PRC1")["Output Comment"])    # invoice price (H04)
+        self.assertIn("$8.00", self.row("OVR1")["Output Comment"])     # contract price (H11)
+        self.assertIn("$-5.00", self.row("NEG1")["Output Comment"])    # negative total
 
 
 if __name__ == "__main__":

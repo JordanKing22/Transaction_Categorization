@@ -11,9 +11,10 @@ Pipeline overview (see process_workbook for the orchestration):
      invoice number), and contract pricing (``enrich_with_contract_pricing``,
      keyed by the matched HASP material with transaction-part fallback for
      rows that did not match HASP).
-  5. Assign a category + reason to each row (``categorize_row``) and build
-     output comments for Paid / Payment Pending rows (Paid comments include
-     FBL1N clearing dates and amounts when available).
+  5. Assign a category + reason to each row (``categorize_row``) and build a
+     dated output comment for every category with the key qty/price details
+     (``build_output_comment``; Paid comments include FBL1N clearing dates
+     and amounts when available).
   6. Write everything to a multi-sheet Excel workbook.
 """
 from __future__ import annotations
@@ -379,6 +380,25 @@ def format_id_list(value) -> str:
     parts = [p.strip() for p in str(value).split("&")]
     cleaned = [strip_excel_float_suffix(p) for p in parts if p]
     return " & ".join(cleaned)
+
+
+def format_qty(value) -> str:
+    """Render a quantity as a plain number ('5', '2.5'); 'UNKNOWN' when missing."""
+    n = to_num(value)
+    return f"{n:g}" if not pd.isna(n) else "UNKNOWN"
+
+
+def currency_or_unknown(value) -> str:
+    """Like format_currency, but a missing value reads 'UNKNOWN' instead of $0.00."""
+    n = to_num(value)
+    return format_currency(n) if not pd.isna(n) else "UNKNOWN"
+
+
+def po_display(row: pd.Series) -> str:
+    """PO text for output comments: normalized PO, else raw, else 'UNKNOWN PO'."""
+    po = row.get("PO_norm", "") or row.get("PO", "")
+    s = str(po).strip()
+    return s if s else "UNKNOWN PO"
 
 # -----------------------------
 # Date proximity helpers (HASP receipt vs transaction invoice date)
@@ -1408,9 +1428,9 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
                 "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty, GR complete (TBD=0), and 'Still to be invoiced' exists."
             )
 
-        # 'Line trashed?'
-        if "X" in sap_deletion_indicators:
-            return CAT_H22_CREDIT_NOTE, "SAP shows deletion/return/credit indicators; request credit note."
+        # 'Line trashed?' — deletion indicator 'L' marks deleted/credit lines
+        if "L" in sap_deletion_indicators:
+            return CAT_H22_CREDIT_NOTE, "SAP deletion indicator 'L' present; request credit note."
 
     if match.found and (match.qty_match is True):
         # Prefer date-aware contract flags when present; fall back to legacy flags
@@ -1494,7 +1514,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
 # -----------------------------
 def build_h12_paid_comment(row: pd.Series) -> str:
     """Comment for H12 (Paid, Not Offset) rows."""
-    po = row.get("PO_norm", "") or row.get("PO", "")
+    po = po_display(row)
     amount = row.get("HASP Invoice Amount")
     paid_date = row.get("HASP Paid Dates", "")
     paid_date_text = paid_date if str(paid_date).strip() else "UNKNOWN DATE"
@@ -1520,7 +1540,7 @@ def build_h13_pending_comment(row: pd.Series) -> str:
     Receipt date comes from HASP AQ. Reference number comes from HASP AE.
     Amount uses HASP invoice amount.
     """
-    po = row.get("PO_norm", "") or row.get("PO", "")
+    po = po_display(row)
     amount = row.get("HASP Invoice Amount")
     planned_value = row.get("HASP Est. Paymt. Dates", row.get("Est. Paymt. Date"))
     planned_dt = pd.to_datetime(planned_value, errors="coerce")
@@ -1531,6 +1551,88 @@ def build_h13_pending_comment(row: pd.Series) -> str:
     return (
         f"{TODAY_MMDD}: PO {po} will be paid for {format_currency_list(amount)} on {planned_text} "
         f"via reference {ref_text} based on a receipt date of {receipt_text}"
+    )
+
+
+def build_output_comment(category: str, row: pd.Series, reason: str = "") -> str:
+    """Build the Output Comment for a categorized row. Every category gets a
+    dated comment carrying the key qty/price values behind the decision."""
+    if category == CAT_H12_PAID_NOT_OFFSET:
+        return build_h12_paid_comment(row)
+    if category == CAT_H13_PAYMENT_PENDING:
+        return build_h13_pending_comment(row)
+
+    po = po_display(row)
+    inv_qty = format_qty(row.get("Qty"))
+    hasp_qty = format_qty(row.get("HASP Qty Total"))
+    inv_price = currency_or_unknown(row.get("Unit Price"))
+    hasp_price = currency_or_unknown(row.get("HASP Unit Price"))
+    contract_price = currency_or_unknown(row.get("Contract Price (by Invoice Date)"))
+
+    if category == CAT_H04_INCORRECT_PRICE:
+        return (
+            f"{TODAY_MMDD}: INCORRECT PRICE. PO {po} invoiced at {inv_price} "
+            f"vs contract price {contract_price} (HASP unit price {hasp_price})."
+        )
+    if category == CAT_H05_INCORRECT_QTY:
+        sap_ordered = to_num(row.get("SAP Ordered Qty (PO+Material, InvDate Filter)"))
+        sap_text = f"; SAP ordered {format_qty(sap_ordered)}" if not pd.isna(sap_ordered) else ""
+        return (
+            f"{TODAY_MMDD}: INCORRECT QTY. PO {po} invoiced qty {inv_qty} "
+            f"vs HASP qty {hasp_qty}{sap_text}."
+        )
+    if category == CAT_H06_PO_ISSUE:
+        return (
+            f"{TODAY_MMDD}: PO ISSUE. PO {po} not found in HASP or SAP me2n; "
+            f"verify the PO number with the requester."
+        )
+    if category == CAT_H07_POD_REQUESTED:
+        ordered = format_qty(row.get("SAP Ordered Qty (PO+Material, InvDate Filter)"))
+        tbd = format_qty(row.get("SAP TBD Qty (PO+Material, InvDate Filter)"))
+        return (
+            f"{TODAY_MMDD}: POD REQUESTED. PO {po} shows {ordered} ordered with {tbd} "
+            f"still to be delivered in SAP; awaiting proof of delivery."
+        )
+    if category == CAT_H11_OVERPAYMENT:
+        total = currency_or_unknown(row.get("Total Invoice"))
+        ar = currency_or_unknown(row.get("AR Balance"))
+        return (
+            f"{TODAY_MMDD}: OVERPAYMENT REVIEW. PO {po} shows negative amount "
+            f"(invoice total {total}, AR balance {ar}); review for credit memo/overpayment."
+        )
+    if category == CAT_H11_OVERPAYMENT_ADDL:
+        return (
+            f"{TODAY_MMDD}: OVERPAYMENT REVIEW. PO {po} HASP unit price {hasp_price} "
+            f"exceeds contract price {contract_price}; review for overpayment."
+        )
+    if category == CAT_H16_INVOICE_REQUESTED:
+        tbi = format_qty(row.get("SAP TBI Qty (PO+Material, InvDate Filter)"))
+        return (
+            f"{TODAY_MMDD}: INVOICE REQUESTED. PO {po} goods receipt complete with {tbi} "
+            f"still to be invoiced in SAP; invoice requested from vendor."
+        )
+    if category == CAT_H18_SUMMARY_PO:
+        line_count = format_qty(row.get("SAP Line Count"))
+        return (
+            f"{TODAY_MMDD}: SUMMARY PO. PO {po} shows {line_count} SAP lines with no material; "
+            f"move to summary accounts."
+        )
+    if category == CAT_H21_ERS_ADJUSTMENT:
+        return (
+            f"{TODAY_MMDD}: ERS ADJUSTMENT. PO {po} contract price {contract_price} "
+            f"vs HASP unit price {hasp_price} and invoice price {inv_price}; ERS adjustment needed."
+        )
+    if category == CAT_H22_CREDIT_NOTE:
+        indicators = str(row.get("SAP Deletion Indicators", "") or "").strip() or "L"
+        return (
+            f"{TODAY_MMDD}: CREDIT NOTE REQUESTED. PO {po} SAP deletion indicator {indicators}; "
+            f"request credit note for {inv_qty} @ {inv_price}."
+        )
+    # H20 and any future category: generic summary of what was compared
+    detail = f" {reason}" if str(reason).strip() else ""
+    return (
+        f"{TODAY_MMDD}: ACTION REQUIRED. PO {po} invoiced {inv_qty} @ {inv_price} "
+        f"vs HASP qty {hasp_qty} @ {hasp_price}.{detail}"
     )
 
 # -----------------------------
@@ -1774,12 +1876,7 @@ def process_workbook(input_file: str,
         category, reason = categorize_row(row, match)
         categories.append(category)
         reasons.append(reason)
-        if category == CAT_H12_PAID_NOT_OFFSET:
-            comments.append(build_h12_paid_comment(row))
-        elif category == CAT_H13_PAYMENT_PENDING:
-            comments.append(build_h13_pending_comment(row))
-        else:
-            comments.append("")
+        comments.append(build_output_comment(category, row, reason))
     result_df["Category"] = categories
     result_df["Reason"] = reasons
     result_df["Output Comment"] = comments
