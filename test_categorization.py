@@ -71,7 +71,8 @@ def build_tx(rows) -> pd.DataFrame:
 
 
 def build_hasp(rows) -> pd.DataFrame:
-    """rows: dicts with po, part, qty, price, amount, clearing (optional)."""
+    """rows: dicts with po, part, qty, price, amount, clearing (optional),
+    receipt (optional, defaults to RECEIPT_DATE)."""
     hasp = blank_frame(len(rows), 27)  # through column AA
     for i, r in enumerate(rows):
         hasp.iloc[i, col("B")] = 9000 + i               # reference number
@@ -82,7 +83,7 @@ def build_hasp(rows) -> pd.DataFrame:
         hasp.iloc[i, col("L")] = r["price"]
         hasp.iloc[i, col("M")] = r["amount"]
         hasp.iloc[i, col("Q")] = "2025-07-15"           # est. payment date
-        hasp.iloc[i, col("AA")] = RECEIPT_DATE
+        hasp.iloc[i, col("AA")] = r.get("receipt", RECEIPT_DATE)
         if r.get("clearing") is not None:
             hasp.iloc[i, col("R")] = "2025-06-20"       # paid date
             hasp.iloc[i, col("S")] = r["clearing"]
@@ -150,6 +151,19 @@ TX_ROWS = [
     dict(po="A100000017", invoice_no="PAY1", part="PAY-1", qty=5, price=5.0, total=25.0),
     # ERS without any me2n data (net price unavailable)
     dict(po="A100000018", invoice_no="ERS3", part="ERS-3", qty=5, price=10.0, total=50.0),
+    # ERS artifact: PO net price == contract, HASP amount consistent,
+    # HASP unit price stored at per-100 scale -> not a real underbilling
+    dict(po="A100000019", invoice_no="ERS4", part="ERS-4", qty=5, price=12.0, total=60.0),
+    # Qty over-receipt scenarios
+    dict(po="A100000020", invoice_no="QTY1", part="QTY-1", qty=10, price=5.0, total=50.0),
+    dict(po="A100000021", invoice_no="QTY3", part="QTY-3", qty=10, price=5.0, total=50.0),
+    dict(po="A100000022", invoice_no="QTY2", part="QTY-2", qty=10, price=5.0, total=50.0),
+    # No-contract fallback / catch-all scenarios
+    dict(po="A100000023", invoice_no="ACT2", part="ACT-2", qty=5, price=5.0, total=35.0),
+    dict(po="A100000024", invoice_no="ACT3", part="ACT-3", qty=5, price=4.0, total=20.0),
+    # Non-numeric contract price (NOVATED / RFQ)
+    dict(po="A100000025", invoice_no="NOV1", part="NOV-1", qty=5, price=7.0, total=35.0),
+    dict(po="A100000026", invoice_no="NOV2", part="NOV-2", qty=5, price=5.0, total=25.0),
 ]
 
 HASP_ROWS = [
@@ -167,6 +181,20 @@ HASP_ROWS = [
     dict(po="A100000016", part="ACT-1", qty=5, price=5.0, amount=25.0),   # price differs from invoice (7.0)
     dict(po="A100000017", part="PAY-1", qty=5, price=5.0, amount=25.0, clearing=5100000099.0),
     dict(po="A100000018", part="ERS-3", qty=5, price=10.0, amount=50.0),
+    # ERS4: unit price at per-100 scale but amount = qty x contract (consistent)
+    dict(po="A100000019", part="ERS-4", qty=5, price=0.12, amount=60.0),
+    # QTY1: 6 + 6 received on DIFFERENT dates (later shipment aggregated)
+    dict(po="A100000020", part="QTY-1", qty=6, price=5.0, amount=30.0, receipt="2025-06-05"),
+    dict(po="A100000020", part="QTY-1", qty=6, price=5.0, amount=30.0, receipt="2025-06-20"),
+    # QTY3: same as QTY1 but paid (clearing number present)
+    dict(po="A100000021", part="QTY-3", qty=6, price=5.0, amount=30.0, receipt="2025-06-05", clearing=5100000777.0),
+    dict(po="A100000021", part="QTY-3", qty=6, price=5.0, amount=30.0, receipt="2025-06-20"),
+    # QTY2: 12 received on a SINGLE date (genuine over-delivery)
+    dict(po="A100000022", part="QTY-2", qty=12, price=5.0, amount=60.0, receipt="2025-06-05"),
+    dict(po="A100000023", part="ACT-2", qty=5, price=5.0, amount=25.0),  # amount differs from invoice (35.0)
+    dict(po="A100000024", part="ACT-3", qty=5, price=5.0, amount=25.0),  # price above invoice (4.0)
+    dict(po="A100000025", part="NOV-1", qty=5, price=5.0, amount=25.0),  # price differs from invoice (7.0)
+    dict(po="A100000026", part="NOV-2", qty=5, price=5.0, amount=25.0),  # price agrees with invoice
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -178,6 +206,9 @@ CONTRACT_ROWS = [
     ("ERS-2", "CT-ERS2", 10.0),    # invoice below contract -> H21 (legacy)
     ("TOL-1", "CT-TOL1", 10.005),  # within PRICE_TOL of HASP/invoice -> no pricing category
     ("ERS-3", "CT-ERS3", 12.0),    # like ERS-1 but with no me2n net price to verify
+    ("ERS-4", "CT-ERS4", 12.0),    # net == contract AND HASP billing consistent -> not ERS
+    ("NOV-1", "CT-NOV1", "NOVATED"),  # text contract price + price disagreement -> review
+    ("NOV-2", "CT-NOV2", "RFQ"),      # text contract price + prices agree -> proceed normally
 ]
 
 ME2N_ROWS = [
@@ -199,6 +230,8 @@ ME2N_ROWS = [
     dict(po="A100000014", material="", ordered=0, tbd=0),
     dict(po="A100000014", material="", ordered=0, tbd=0),
     dict(po="A100000014", material="", ordered=0, tbd=0),
+    # ERS4: PO net price already matches the contract price (12.0)
+    dict(po="A100000019", material="ERS-4", ordered=5, tbd=0, tbi=0, net_price=12.0),
 ]
 
 
@@ -351,13 +384,72 @@ class CategorizationTests(unittest.TestCase):
         self.assertEqual(r["Category"], ct.CAT_H06_PO_ISSUE)
         self.assertIn("not found in HASP or SAP me2n", r["Output Comment"])
 
-    def test_catch_all_gets_generic_comment(self):
-        """Price mismatch with no contract to arbitrate -> H20 with a comment
-        summarizing the invoice-vs-HASP comparison."""
+    # ----- Multi-date over-receipt vs genuine quantity problems -----
+
+    def test_later_shipment_aggregation_is_payment_pending(self):
+        """Invoice 10; HASP shows 6 + 6 on DIFFERENT receipt dates (12 total).
+        No single date exceeds the invoice qty -> the excess is a later
+        shipment aggregated into the PO -> H13, not H05."""
+        r = self.row("QTY1")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+    def test_later_shipment_aggregation_with_clearing_is_paid(self):
+        """Same as QTY1 but HASP carries a clearing number -> H12."""
+        r = self.row("QTY3")
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+
+    def test_same_date_over_receipt_is_incorrect_qty(self):
+        """Invoice 10; HASP shows 12 received on a SINGLE date -> genuine
+        over-delivery -> H05 stays."""
+        r = self.row("QTY2")
+        self.assertEqual(r["Category"], ct.CAT_H05_INCORRECT_QTY)
+
+    # ----- ERS artifact suppression -----
+
+    def test_no_ers_when_po_and_hasp_billing_match_contract(self):
+        """Net price == contract (12.00) and HASP invoiced amount == qty x
+        contract; the low-looking HASP unit price (0.12, per-100 scale) is a
+        format artifact, not a real underbilling -> H13, not H21."""
+        r = self.row("ERS4")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+    # ----- No-contract price fallback (HASP as benchmark) -----
+
+    def test_invoice_above_hasp_without_contract_is_incorrect_price(self):
+        """Invoice 7.00 above HASP 5.00 with no contract on file -> H04."""
         r = self.row("ACT1")
+        self.assertEqual(r["Category"], ct.CAT_H04_INCORRECT_PRICE)
+        self.assertIn("$7.00", r["Output Comment"])               # invoice price
+        self.assertIn("HASP unit price $5.00", r["Output Comment"])
+
+    def test_hasp_above_invoice_without_contract_is_overpayment_review(self):
+        """HASP 5.00 above invoice 4.00 with no contract -> H11 additional."""
+        r = self.row("ACT3")
+        self.assertEqual(r["Category"], ct.CAT_H11_OVERPAYMENT_ADDL)
+        self.assertIn("$4.00", r["Output Comment"])               # invoice price
+
+    def test_catch_all_still_used_for_amount_mismatch(self):
+        """Qty and price match but amounts disagree, no contract -> the H20
+        catch-all is preserved for genuinely unresolved rows."""
+        r = self.row("ACT2")
         self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
-        self.assertIn("$7.00", r["Output Comment"])   # invoice price
-        self.assertIn("$5.00", r["Output Comment"])   # HASP price
+
+    # ----- Non-numeric contract price (NOVATED / RFQ) -----
+
+    def test_text_contract_price_with_price_disagreement_needs_review(self):
+        """Contract price reads 'NOVATED' and invoice price disagrees with
+        HASP -> needs more review (H20) quoting the text."""
+        r = self.row("NOV1")
+        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertIn("NOVATED", r["Reason"])
+        self.assertIn("needs more review", r["Reason"])
+        self.assertIn("NOVATED", r["Output Comment"])
+
+    def test_text_contract_price_with_agreeing_prices_proceeds_normally(self):
+        """Contract price reads 'RFQ' but invoice and HASP prices agree ->
+        proceed normally assuming the price is right -> H13."""
+        r = self.row("NOV2")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
 
     def test_paid_not_offset_comment(self):
         """Clearing number present and everything lines up -> H12 with the
