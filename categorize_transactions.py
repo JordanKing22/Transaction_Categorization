@@ -1618,9 +1618,32 @@ def build_output_comment(category: str, row: pd.Series, reason: str = "") -> str
             f"move to summary accounts."
         )
     if category == CAT_H21_ERS_ADJUSTMENT:
+        # Two cases: if the ME2N net price already matches the contract price
+        # the PO is priced correctly and the adjustment can proceed; if not,
+        # the buyer must update the PO price first.
+        sap_net_prices = row.get("SAP Net Price List")
+        if not isinstance(sap_net_prices, list):
+            sap_net_prices = []
+        contract_value = to_num(row.get("Contract Price (by Invoice Date)"))
+        net_matches_contract = contract_price_matches(contract_value, sap_net_prices)
+        net_text = " & ".join(format_currency(p) for p in sap_net_prices) or "UNKNOWN"
+        if net_matches_contract is True:
+            return (
+                f"{TODAY_MMDD}: ERS ADJUSTMENT READY. PO {po} ME2N net price {net_text} "
+                f"matches contract price {contract_price}; ready for ERS adjustment "
+                f"(HASP unit price {hasp_price}, invoice price {inv_price})."
+            )
+        if net_matches_contract is False:
+            return (
+                f"{TODAY_MMDD}: ERS ADJUSTMENT - PRICE UPDATE NEEDED. PO {po} ME2N net price {net_text} "
+                f"does not match contract price {contract_price}; buyer needs to update the PO price "
+                f"before the ERS adjustment (HASP unit price {hasp_price}, invoice price {inv_price})."
+            )
+        # No ME2N net price available to verify PO pricing
         return (
             f"{TODAY_MMDD}: ERS ADJUSTMENT. PO {po} contract price {contract_price} "
-            f"vs HASP unit price {hasp_price} and invoice price {inv_price}; ERS adjustment needed."
+            f"vs HASP unit price {hasp_price} and invoice price {inv_price}; ERS adjustment needed; "
+            f"ME2N net price unavailable to confirm PO pricing."
         )
     if category == CAT_H22_CREDIT_NOTE:
         indicators = str(row.get("SAP Deletion Indicators", "") or "").strip() or "L"

@@ -116,7 +116,7 @@ def build_me2n(rows) -> pd.DataFrame:
         "Item Category": ["" for _ in rows],
         "Release indicator": ["" for _ in rows],
         "Release Strategy": ["" for _ in rows],
-        "Net price": [0 for _ in rows],
+        "Net price": [r.get("net_price", 0) for r in rows],
         "Currency": ["USD" for _ in rows],
         "Price Unit": [1 for _ in rows],
         "Delivery Date": [ME2N_DOC_DATE for _ in rows],
@@ -148,6 +148,8 @@ TX_ROWS = [
     dict(po="A300000015", invoice_no="POI1", part="POI-1", qty=1, price=1.0, total=1.0),
     dict(po="A100000016", invoice_no="ACT1", part="ACT-1", qty=5, price=7.0, total=35.0),
     dict(po="A100000017", invoice_no="PAY1", part="PAY-1", qty=5, price=5.0, total=25.0),
+    # ERS without any me2n data (net price unavailable)
+    dict(po="A100000018", invoice_no="ERS3", part="ERS-3", qty=5, price=10.0, total=50.0),
 ]
 
 HASP_ROWS = [
@@ -164,6 +166,7 @@ HASP_ROWS = [
     dict(po="A100000013", part="IRQ-1", qty=5, price=5.0, amount=25.0),
     dict(po="A100000016", part="ACT-1", qty=5, price=5.0, amount=25.0),   # price differs from invoice (7.0)
     dict(po="A100000017", part="PAY-1", qty=5, price=5.0, amount=25.0, clearing=5100000099.0),
+    dict(po="A100000018", part="ERS-3", qty=5, price=10.0, amount=50.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -174,9 +177,14 @@ CONTRACT_ROWS = [
     ("PRC-1", "CT-PRC1", 10.0),    # invoice above contract -> H04
     ("ERS-2", "CT-ERS2", 10.0),    # invoice below contract -> H21 (legacy)
     ("TOL-1", "CT-TOL1", 10.005),  # within PRICE_TOL of HASP/invoice -> no pricing category
+    ("ERS-3", "CT-ERS3", 12.0),    # like ERS-1 but with no me2n net price to verify
 ]
 
 ME2N_ROWS = [
+    # ERS POs: GR/invoicing complete (TBD=0, TBI=0) so only the net price
+    # matters; ERS-1's net price matches its contract (12.0), ERS-2's doesn't
+    dict(po="A100000001", material="ERS-1", ordered=5, tbd=0, tbi=0, net_price=12.0),
+    dict(po="A100000004", material="ERS-2", ordered=5, tbd=0, tbi=0, net_price=9.0),
     dict(po="A100000007", material="POD-1", ordered=10, tbd=6),
     dict(po="A100000008", material="POD-2", ordered=10, tbd=6),
     dict(po="A200000009", material="POD-3", ordered=10, tbd=6),
@@ -235,6 +243,29 @@ class CategorizationTests(unittest.TestCase):
         r = self.row("ERS2")
         self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
         self.assertIn("below the contract price", r["Reason"])
+
+    def test_ers_ready_when_me2n_net_price_matches_contract(self):
+        """ME2N net price 12.00 equals contract 12.00 -> PO already priced
+        correctly, comment says ready for ERS adjustment."""
+        r = self.row("ERS1")
+        self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
+        self.assertIn("ERS ADJUSTMENT READY", r["Output Comment"])
+        self.assertIn("matches contract price $12.00", r["Output Comment"])
+
+    def test_ers_buyer_update_when_me2n_net_price_differs(self):
+        """ME2N net price 9.00 differs from contract 10.00 -> buyer must
+        update the PO price before the ERS adjustment."""
+        r = self.row("ERS2")
+        self.assertIn("PRICE UPDATE NEEDED", r["Output Comment"])
+        self.assertIn("buyer needs to update the PO price", r["Output Comment"])
+        self.assertIn("$9.00", r["Output Comment"])
+
+    def test_ers_fallback_when_no_me2n_net_price(self):
+        """No me2n data for the PO -> generic ERS comment noting the net
+        price could not be verified."""
+        r = self.row("ERS3")
+        self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
+        self.assertIn("ME2N net price unavailable", r["Output Comment"])
 
     def test_overpayment_when_hasp_price_above_contract(self):
         """HASP 10.00 above contract 8.00 -> Overpayment Requires Additional Review."""
