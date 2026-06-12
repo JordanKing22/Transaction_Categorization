@@ -550,7 +550,14 @@ def pick_line_closest_to_invoice(df: pd.DataFrame, inv_dt) -> pd.DataFrame:
     if df.empty:
         return df
 
-    offsets = df["Receipt Date"].apply(lambda x: days_after_invoice(x, inv_dt)).astype("float")
+    receipt_dt = (
+        df["_receipt_dt"] if "_receipt_dt" in df.columns
+        else pd.to_datetime(df["Receipt Date"], errors="coerce")
+    )
+    inv_dt_parsed = pd.to_datetime(inv_dt, errors="coerce")
+    if pd.isna(inv_dt_parsed):
+        return df.iloc[[0]]
+    offsets = (receipt_dt - inv_dt_parsed).dt.days.astype("float")
 
     # Prefer rows within tolerance (closest offset to 0); else the earliest
     # receipt after the invoice; else the first row.
@@ -811,18 +818,26 @@ def load_contract_pricing(contract_file: Optional[str], contract_sheet: Optional
 # LOOKUP INDEXES (built once from the loaded data)
 # =============================================================================
 
-def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
+def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None) -> dict:
     """Build the HASP lookup structures used by match_transaction:
       - po_set_norm / po_set_raw_text: PO existence sets
-      - grp_po_part: aggregates keyed by (PO_norm, Part_norm)
-      - grp_po_only: aggregates keyed by PO_norm (fallback)
+      - grp_po_part: aggregate row per (PO_norm, Part_norm) key
+      - grp_po_only: aggregate row per PO_norm key (fallback)
       - hasp_lines_by_po_part: raw line groups for subset matching
 
     Both group levels also carry the matched HASP material (hasp_part_norm /
     hasp_part_raw_text) so contract pricing can be looked up from HASP.
+
+    relevant_pos: when given, the aggregates and line map cover only those
+    normalized POs — they are the only keys ever looked up, so skipping the
+    rest of the HASP sheet changes nothing but the build time. The PO
+    existence sets always cover the full sheet.
     """
     po_set_norm = set(hasp["PO_norm"].dropna().astype(str))
     po_set_raw_text = set(hasp["PO Raw Text"].dropna().astype(str))
+
+    if relevant_pos is not None:
+        hasp = hasp[hasp["PO_norm"].isin(relevant_pos)]
 
     # Aggregations shared by both key levels (PO+Part and PO-only).
     common_aggs = dict(
@@ -894,7 +909,9 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
         merged_levels.append(grp)
     grp_po_part, grp_po_only = merged_levels
 
-    # Build raw line map for per-line matching by (PO_norm, Part_norm)
+    # Build raw line map for per-line matching by (PO_norm, Part_norm).
+    # Receipt dates are parsed once here (vectorized) so the per-row subset
+    # matching never re-parses them.
     cols_keep = [
         "PO_norm", "PO Raw",
         "Part_norm", "Part Number",
@@ -902,16 +919,20 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
         "Receipt Date", "Paid Date", "Est. Paymt. Date", "Clearing Number", "Reference Number",
         "_hasp_row",
     ]
-    hasp_lines_by_po_part = {
-        key: sub[cols_keep].copy()
-        for key, sub in hasp.groupby(["PO_norm", "Part_norm"], dropna=False)
-    }
+    lines = hasp[cols_keep].copy()
+    lines["_receipt_dt"] = pd.to_datetime(lines["Receipt Date"], errors="coerce")
+    lines["_qty_f"] = pd.to_numeric(lines["Qty"], errors="coerce")
+    hasp_lines_by_po_part = dict(iter(lines.groupby(["PO_norm", "Part_norm"], dropna=False)))
 
+    # Group keys are unique, so the aggregate frames collapse to one row per
+    # key — keyed dicts make the per-transaction candidate lookup O(1).
     return {
         "po_set_norm": po_set_norm,
         "po_set_raw_text": po_set_raw_text,
-        "grp_po_part": grp_po_part,
-        "grp_po_only": grp_po_only,
+        "grp_po_part": {
+            (r["PO_norm"], r["Part_norm"]): r for _, r in grp_po_part.iterrows()
+        },
+        "grp_po_only": {r["PO_norm"]: r for _, r in grp_po_only.iterrows()},
         "hasp_lines_by_po_part": hasp_lines_by_po_part,
     }
 
@@ -1030,14 +1051,14 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
     qty_sum = float(sel_df["Qty"].sum())
     unit_price = first_nonna(sel_df["Unit Price"])
     inv_amt_sum = float(sel_df["Invoice Amount"].sum())
-    receipt_date = pd.to_datetime(sel_df["Receipt Date"], errors="coerce").max()
+    receipt_date = sel_df["_receipt_dt"].max()
 
     ref_numbers, payment_amounts = payments_by_reference(
         sel_df["Reference Number"], sel_df["Invoice Amount"]
     )
 
     max_same_date_qty = (
-        sel_df.groupby(pd.to_datetime(sel_df["Receipt Date"], errors="coerce"), dropna=False)["Qty"]
+        sel_df.groupby(sel_df["_receipt_dt"], dropna=False)["Qty"]
         .sum().max()
     )
 
@@ -1091,14 +1112,20 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
          (only attempted for small groups, to keep it fast).
     Returns (selected lines, reason) or (None, "") when no subset matches.
     """
-    df = lines_df.copy()
+    df = lines_df
 
     # Optional filter: only consider receipts on/after the invoice date
+    # (_receipt_dt is parsed once in prepare_hasp_indexes)
     if pd.notna(inv_dt):
-        df = df[pd.to_datetime(df["Receipt Date"], errors="coerce") >= inv_dt].copy()
+        df = df[df["_receipt_dt"] >= inv_dt]
 
-    # 1) SINGLE-LINE exact qty match (choose by receipt date proximity)
-    single_exact = df[df["Qty"].apply(lambda x: num_equal(x, qty, QTY_TOL))]
+    # 1) SINGLE-LINE exact qty match (choose by receipt date proximity);
+    # NaN on either side never matches, mirroring num_equal.
+    qty_n = to_num(qty)
+    if pd.isna(qty_n):
+        single_exact = df.iloc[0:0]
+    else:
+        single_exact = df[(df["_qty_f"] - float(qty_n)).abs() <= QTY_TOL]
     if not single_exact.empty:
         chosen = pick_line_closest_to_invoice(single_exact, inv_dt)
         return chosen, "Matched on normalized PO + Part using single HASP line with exact Qty."
@@ -1106,7 +1133,7 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
     # 2) TWO-LINE combination whose qty sum equals the transaction qty
     n = len(df)
     if n <= MAX_LINES_FOR_PAIR_SEARCH:
-        q_list = df["Qty"].astype(float).tolist()
+        q_list = df["_qty_f"].tolist()
         idx_list = df.index.tolist()
         best_pair = None
         best_pair_score = float("-inf")
@@ -1139,23 +1166,14 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
     return None, ""
 
 
-def select_hasp_candidates(po: str, part, indexes: dict) -> Tuple[pd.DataFrame, str]:
-    """Pick aggregate candidates: (PO + Part) first, then PO-only fallback."""
-    grp_po_part = indexes.get("grp_po_part")
-    grp_po_only = indexes.get("grp_po_only")
-
-    candidates = pd.DataFrame()
-    match_type_used = MATCH_PO_ONLY
-
-    if grp_po_part is not None and str(part or "").strip():
-        candidates = grp_po_part[(grp_po_part["PO_norm"] == po) & (grp_po_part["Part_norm"] == part)].copy()
-        match_type_used = MATCH_PO_PART
-
-    if candidates.empty and grp_po_only is not None:
-        candidates = grp_po_only[grp_po_only["PO_norm"] == po].copy()
-        match_type_used = MATCH_PO_ONLY
-
-    return candidates, match_type_used
+def select_hasp_candidates(po: str, part, indexes: dict) -> Tuple[Optional[pd.Series], str]:
+    """Pick the aggregate candidate: (PO + Part) first, then PO-only fallback.
+    Group keys are unique, so each level yields at most one row."""
+    if str(part or "").strip():
+        candidate = indexes.get("grp_po_part", {}).get((po, part))
+        if candidate is not None:
+            return candidate, MATCH_PO_PART
+    return indexes.get("grp_po_only", {}).get(po), MATCH_PO_ONLY
 
 
 def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
@@ -1198,9 +1216,9 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             normalization_recovered_po_match=False,
         )
 
-    candidates, match_type_used = select_hasp_candidates(po, part, indexes)
+    best_row, match_type_used = select_hasp_candidates(po, part, indexes)
 
-    if candidates.empty:
+    if best_row is None:
         reason = "PO exists in HASP, but no candidate survived fallback logic."
         return MatchResult(
             found=False,
@@ -1222,13 +1240,6 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             if subset is not None:
                 return build_line_subset_result(subset, subset_reason, row, norm_recovered_only)
 
-    # Aggregated candidate scoring: prefer the first candidate whose receipt
-    # date is on/shortly after the invoice date, else the first candidate.
-    best_row = next(
-        (r for _, r in candidates.iterrows() if receipt_date_ok(r.get("hasp_receipt_date"), inv_dt)),
-        candidates.iloc[0],
-    )
-
     recovered = bool(
         norm_recovered_only
         or bool(best_row.get("normalization_recovered_po_match", False))
@@ -1241,7 +1252,7 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
     common = dict(
         found=True,
         po_found=True,
-        candidate_count=len(candidates),
+        candidate_count=1,
         hasp_qty_total=best_row.get("hasp_qty_total"),
         hasp_invoice_amount=best_row.get("hasp_invoice_amount"),
         hasp_receipt_date=best_row.get("hasp_receipt_date"),
@@ -2297,7 +2308,7 @@ def process_workbook(input_file: str,
 
     # --- Build indexes ---
     contract_idx = prepare_contract_indexes(contract_df)
-    indexes = prepare_hasp_indexes(hasp)
+    indexes = prepare_hasp_indexes(hasp, relevant_pos=set(tx["PO_norm"].dropna()))
     me2n_idx = prepare_me2n_indexes(me2n_df) if me2n_loaded else None
 
     has_me2n_idx = me2n_idx is not None and not me2n_idx.empty

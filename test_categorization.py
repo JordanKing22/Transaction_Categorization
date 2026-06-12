@@ -787,5 +787,97 @@ class HaspPaymentStatusTests(unittest.TestCase):
         self.assertEqual(ct.hasp_payment_status(None, 25.0), "paid")
 
 
+class PerformanceTests(unittest.TestCase):
+    """Guards on the matching fast path: HASP indexes must only be built for
+    transaction-referenced POs (structural, flake-free) and a full run at
+    moderate scale must stay well under the pre-optimization runtime."""
+
+    N_MATCHED = 500       # tx rows, each with 1 matching HASP line
+    N_NOISE_POS = 1000    # HASP POs never referenced by any transaction
+    TIME_BUDGET_SECONDS = 15.0  # pre-optimization this scale took 20s+
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        tmp_path = Path(cls.tmp.name)
+        cls.input_path = tmp_path / "input.xlsx"
+        cls.out_path = tmp_path / "out.xlsx"
+
+        tx_rows, hasp_rows = [], []
+        for i in range(cls.N_MATCHED):
+            po = f"A5{i:08d}"
+            qty, price = 5, 10.0
+            tx_rows.append(dict(po=po, invoice_no=f"PERF{i}", part=f"PERF-{i}",
+                                qty=qty, price=price, total=qty * price))
+            # Even rows paid in full (clearing), odd rows awaiting payment;
+            # every 10th HASP part renamed -> PO-only fallback path.
+            part = f"PERF-{i}X" if i % 10 == 0 else f"PERF-{i}"
+            hasp_rows.append(dict(po=po, part=part, qty=qty, price=price,
+                                  amount=qty * price,
+                                  clearing=5200000000 + i if i % 2 == 0 else None))
+        # One tx PO that exists nowhere in HASP
+        tx_rows.append(dict(po="A800000000", invoice_no="PERFNOPO", part="NP-1",
+                            qty=1, price=1.0, total=1.0))
+        # HASP noise: POs never referenced by the transaction sheet
+        cls.noise_pos = {f"A9{i:08d}" for i in range(cls.N_NOISE_POS)}
+        for i, po in enumerate(sorted(cls.noise_pos)):
+            hasp_rows.append(dict(po=po, part=f"NOISE-{i}", qty=1, price=1.0, amount=1.0))
+            hasp_rows.append(dict(po=po, part=f"NOISE-{i}B", qty=2, price=1.0, amount=2.0))
+
+        cls.tx_pos = {r["po"] for r in tx_rows}
+        with pd.ExcelWriter(cls.input_path, engine="openpyxl") as writer:
+            build_tx(tx_rows).to_excel(writer, index=False, sheet_name="Transactions")
+            build_hasp(hasp_rows).to_excel(writer, index=False, sheet_name="HASP")
+
+        import time
+        start = time.monotonic()
+        ct.process_workbook(str(cls.input_path), None, "HASP", str(cls.out_path),
+                            None, None, None, None)
+        cls.elapsed = time.monotonic() - start
+        cls.results = pd.read_excel(cls.out_path, sheet_name="Categorized")
+
+    def row(self, invoice_no: str) -> pd.Series:
+        sel = self.results[self.results["Invoice No"].astype(str) == invoice_no]
+        self.assertEqual(len(sel), 1, f"expected one row for {invoice_no}")
+        return sel.iloc[0]
+
+    def test_indexes_built_only_for_referenced_pos(self):
+        """Aggregates and the line map must scale with the transaction sheet,
+        not the HASP sheet: noise POs stay out of the lookup structures but
+        remain visible to the PO existence check."""
+        hasp = ct.load_hasp_sheet(str(self.input_path), "HASP")
+        indexes = ct.prepare_hasp_indexes(hasp, relevant_pos=self.tx_pos)
+
+        po_only_keys = set(indexes["grp_po_only"].keys())
+        self.assertTrue(po_only_keys <= self.tx_pos,
+                        "PO-only aggregates include non-transaction POs")
+        line_map_pos = {po for po, _ in indexes["hasp_lines_by_po_part"].keys()}
+        self.assertTrue(line_map_pos <= self.tx_pos,
+                        "line map includes non-transaction POs")
+        self.assertTrue(self.noise_pos <= indexes["po_set_norm"],
+                        "PO existence set must still cover the full HASP sheet")
+
+    def test_full_run_within_time_budget(self):
+        """Coarse wall-clock cap: catches an O(tx x HASP) regression without
+        being sensitive to normal machine variance."""
+        self.assertLess(
+            self.elapsed, self.TIME_BUDGET_SECONDS,
+            f"process_workbook took {self.elapsed:.1f}s for "
+            f"{self.N_MATCHED + 1} tx rows; the matching fast path has likely regressed"
+        )
+
+    def test_fast_path_categories_are_correct(self):
+        """The optimized lookups must produce the same decisions: paid with a
+        covering clearing, pending without, NO_PO for an unknown PO, and the
+        PO-only fallback (renamed part) still routes to payment."""
+        self.assertEqual(self.row("PERF2")["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        self.assertEqual(self.row("PERF3")["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        self.assertEqual(self.row("PERFNOPO")["Match Type"], ct.MATCH_NO_PO)
+        renamed = self.row("PERF10")  # i % 10 == 0 and even -> PO-only, paid
+        self.assertEqual(renamed["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertEqual(renamed["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
