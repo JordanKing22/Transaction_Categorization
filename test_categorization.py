@@ -72,10 +72,11 @@ def build_tx(rows) -> pd.DataFrame:
 
 def build_hasp(rows) -> pd.DataFrame:
     """rows: dicts with po, part, qty, price, amount, clearing (optional),
-    receipt (optional, defaults to RECEIPT_DATE)."""
+    receipt (optional, defaults to RECEIPT_DATE), ref (optional reference
+    number, defaults to a distinct 9000+i per line)."""
     hasp = blank_frame(len(rows), 27)  # through column AA
     for i, r in enumerate(rows):
-        hasp.iloc[i, col("B")] = 9000 + i               # reference number
+        hasp.iloc[i, col("B")] = r.get("ref", 9000 + i)  # reference number
         hasp.iloc[i, col("F")] = r["po"]
         hasp.iloc[i, col("H")] = r["part"]
         hasp.iloc[i, col("I")] = r["qty"]
@@ -164,6 +165,12 @@ TX_ROWS = [
     # Non-numeric contract price (NOVATED / RFQ)
     dict(po="A100000025", invoice_no="NOV1", part="NOV-1", qty=5, price=7.0, total=35.0),
     dict(po="A100000026", invoice_no="NOV2", part="NOV-2", qty=5, price=5.0, total=25.0),
+    # Per-reference payment splits in H12/H13 comments
+    dict(po="A100000027", invoice_no="REF1", part="REF-1", qty=10, price=5.0, total=50.0),
+    dict(po="A100000028", invoice_no="REF2", part="REF-2", qty=10, price=5.0, total=50.0),
+    dict(po="A100000029", invoice_no="REF3", part="REF-3", qty=10, price=5.0, total=50.0),
+    dict(po="A100000030", invoice_no="REF4", part="REF-4", qty=10, price=5.0, total=50.0),
+    dict(po="A100000031", invoice_no="REF5", part="REF-5", qty=9, price=5.0, total=45.0),
 ]
 
 HASP_ROWS = [
@@ -195,6 +202,23 @@ HASP_ROWS = [
     dict(po="A100000024", part="ACT-3", qty=5, price=5.0, amount=25.0),  # price above invoice (4.0)
     dict(po="A100000025", part="NOV-1", qty=5, price=5.0, amount=25.0),  # price differs from invoice (7.0)
     dict(po="A100000026", part="NOV-2", qty=5, price=5.0, amount=25.0),  # price agrees with invoice
+    # REF1: two lines under DIFFERENT references -> pending comment splits amounts
+    dict(po="A100000027", part="REF-1", qty=5, price=5.0, amount=25.0, ref=8801),
+    dict(po="A100000027", part="REF-1", qty=5, price=5.0, amount=25.0, ref=8802),
+    # REF2: same shape but paid (clearing numbers) -> PAID comment splits amounts
+    dict(po="A100000028", part="REF-2", qty=5, price=5.0, amount=25.0, ref=8811, clearing=5100000300.0),
+    dict(po="A100000028", part="REF-2", qty=5, price=5.0, amount=25.0, ref=8812, clearing=5100000300.0),
+    # REF3: two lines under the SAME reference -> amounts stay aggregated
+    dict(po="A100000029", part="REF-3", qty=5, price=5.0, amount=25.0, ref=7777),
+    dict(po="A100000029", part="REF-3", qty=5, price=5.0, amount=25.0, ref=7777),
+    # REF4: same reference spelled with/without the Excel '.0' float artifact
+    dict(po="A100000030", part="REF-4", qty=5, price=5.0, amount=25.0, ref="5200111222.0"),
+    dict(po="A100000030", part="REF-4", qty=5, price=5.0, amount=25.0, ref=5200111222),
+    # REF5: three lines, three references (3+3+3 defeats the 2-line subset
+    # search, so this exercises the aggregated-group path)
+    dict(po="A100000031", part="REF-5", qty=3, price=5.0, amount=15.0, ref=8821),
+    dict(po="A100000031", part="REF-5", qty=3, price=5.0, amount=15.0, ref=8822),
+    dict(po="A100000031", part="REF-5", qty=3, price=5.0, amount=15.0, ref=8823),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -460,6 +484,54 @@ class CategorizationTests(unittest.TestCase):
         self.assertIn("5100000099", r["Output Comment"])
         self.assertNotIn("5100000099.0", r["Output Comment"])
 
+    # ----- Per-reference payment splits in H12/H13 comments -----
+
+    def test_pending_comment_splits_amounts_per_reference(self):
+        """Two HASP lines under different references -> the pending comment
+        shows one amount per reference, aligned with the reference list."""
+        r = self.row("REF1")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        comment = r["Output Comment"]
+        self.assertIn("$25.00 & $25.00", comment)
+        self.assertIn("via reference 8801 & 8802", comment)
+
+    def test_paid_comment_splits_amounts_per_reference(self):
+        """Same shape with clearing numbers -> the PAID comment splits too."""
+        r = self.row("REF2")
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        comment = r["Output Comment"]
+        self.assertIn("PAID.", comment)
+        self.assertIn("$25.00 & $25.00", comment)
+        self.assertIn("via reference 8811 & 8812", comment)
+
+    def test_same_reference_keeps_aggregated_amount(self):
+        """Two lines under ONE reference -> single summed amount, and the
+        reference appears exactly once."""
+        r = self.row("REF3")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        comment = r["Output Comment"]
+        self.assertIn("$50.00", comment)
+        self.assertNotIn("$25.00 & $25.00", comment)
+        self.assertEqual(comment.count("7777"), 1)
+
+    def test_float_artifact_reference_not_duplicated(self):
+        """'5200111222.0' and 5200111222 are the same reference -> shown
+        once, amounts aggregated."""
+        r = self.row("REF4")
+        comment = r["Output Comment"]
+        self.assertEqual(comment.count("5200111222"), 1)
+        self.assertNotIn("5200111222.0", comment)
+        self.assertIn("$50.00", comment)
+
+    def test_aggregate_path_splits_three_references(self):
+        """Three lines / three references matched via the aggregated (PO,
+        Part) group -> three amounts split in reference order."""
+        r = self.row("REF5")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        comment = r["Output Comment"]
+        self.assertIn("$15.00 & $15.00 & $15.00", comment)
+        self.assertIn("via reference 8821 & 8822 & 8823", comment)
+
     # ----- Output comments are populated and dynamic for every category -----
 
     def test_every_row_has_an_output_comment(self):
@@ -475,6 +547,33 @@ class CategorizationTests(unittest.TestCase):
         self.assertIn("$12.00", self.row("PRC1")["Output Comment"])    # invoice price (H04)
         self.assertIn("$8.00", self.row("OVR1")["Output Comment"])     # contract price (H11)
         self.assertIn("$-5.00", self.row("NEG1")["Output Comment"])    # negative total
+
+
+class PaymentsByReferenceTests(unittest.TestCase):
+    """Unit tests for the per-reference amount aggregation helper."""
+
+    def test_all_blank_references(self):
+        self.assertEqual(ct.payments_by_reference([None, ""], [10, 20]), ("", ""))
+
+    def test_single_reference_falls_back_to_total(self):
+        refs, amounts = ct.payments_by_reference(["9001", "9001.0"], [10, 20])
+        self.assertEqual(refs, "9001")
+        self.assertEqual(amounts, "")
+
+    def test_blank_mixed_with_multiple_references_falls_back(self):
+        refs, amounts = ct.payments_by_reference(["9001", None, "9002"], [10, 5, 20])
+        self.assertEqual(refs, "9001 & 9002")
+        self.assertEqual(amounts, "")
+
+    def test_distinct_references_split_amounts_in_order(self):
+        refs, amounts = ct.payments_by_reference(["9002", "9001", "9002.0"], [10, 20, 5])
+        self.assertEqual(refs, "9002 & 9001")
+        self.assertEqual(amounts, "15.0 & 20.0")
+
+    def test_nan_amount_counts_as_zero_in_its_bucket(self):
+        refs, amounts = ct.payments_by_reference(["A", "B"], [float("nan"), 20])
+        self.assertEqual(refs, "A & B")
+        self.assertEqual(amounts, "0.0 & 20.0")
 
 
 if __name__ == "__main__":

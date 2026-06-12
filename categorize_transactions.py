@@ -188,6 +188,9 @@ class MatchResult:
     matched_hasp_norm_pos: str = ""
     normalization_recovered_po_match: bool = False
     hasp_reference_numbers: str = ""
+    # Per-reference summed amounts aligned 1:1 with hasp_reference_numbers,
+    # '' when the matched lines don't warrant a split (see payments_by_reference).
+    hasp_payment_amounts: str = ""
     hasp_paid_dates: str = ""
     hasp_est_payment_dates: str = ""
     hasp_clearing_numbers: str = ""
@@ -299,6 +302,42 @@ def join_unique_text(values) -> str:
         seen.add(s)
         unique.append(s)
     return " & ".join(unique)
+
+def payments_by_reference(refs, amounts) -> Tuple[str, str]:
+    """Aggregate matched HASP payment lines per reference number.
+
+    refs and amounts are equal-length iterables taken from the same lines.
+    Reference keys are deduplicated on their normalized form (whitespace
+    stripped, Excel '.0' float artifact removed) so '5100123456.0' and
+    '5100123456' collapse into one reference; amounts are summed within each
+    reference bucket (NaN amounts count as 0), first-seen order preserved.
+
+    Returns (refs_text, amounts_text), both ' & '-joined:
+      - refs_text: the distinct non-blank normalized references.
+      - amounts_text: one summed amount per reference, aligned 1:1 with
+        refs_text — or '' when a per-reference split is not warranted
+        (fewer than two distinct references, or blank-reference lines mixed
+        in, which would misalign amounts against the displayed references).
+        Callers fall back to the single summed total when it is ''.
+    """
+    keys = []
+    sums = {}
+    has_blank_ref = False
+    for r, a in zip(refs, amounts):
+        key = "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+        if not key:
+            has_blank_ref = True
+            continue
+        if key not in sums:
+            keys.append(key)
+            sums[key] = 0.0
+        amt = to_num(a)
+        if not pd.isna(amt):
+            sums[key] += amt
+    refs_text = " & ".join(keys)
+    if len(keys) < 2 or has_blank_ref:
+        return refs_text, ""
+    return refs_text, " & ".join(str(sums[k]) for k in keys)
 
 def first_nonblank_norm_text(values) -> str:
     """First value that is non-blank after norm_text, else ''. Deterministic
@@ -775,7 +814,6 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
             matched_hasp_raw_pos=("PO Raw", safe_join),
             matched_hasp_norm_pos=("PO_norm", safe_join),
             normalization_recovered_po_match=("PO Normalization Changed", "any"),
-            hasp_reference_numbers=("Reference Number", join_unique_text),
             hasp_paid_dates=("Paid Date", join_unique_dates),
             hasp_est_payment_dates=("Est. Paymt. Date", join_unique_dates),
             hasp_clearing_numbers=("Clearing Number_norm", join_unique_text),
@@ -795,7 +833,6 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
             matched_hasp_raw_pos=("PO Raw", safe_join),
             matched_hasp_norm_pos=("PO_norm", safe_join),
             normalization_recovered_po_match=("PO Normalization Changed", "any"),
-            hasp_reference_numbers=("Reference Number", join_unique_text),
             hasp_paid_dates=("Paid Date", join_unique_dates),
             hasp_est_payment_dates=("Est. Paymt. Date", join_unique_dates),
             hasp_clearing_numbers=("Clearing Number_norm", join_unique_text),
@@ -823,6 +860,29 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
         .rename("hasp_max_same_date_qty").reset_index()
     )
     grp_po_only = grp_po_only.merge(per_date_po, on=["PO_norm"], how="left")
+
+    # Reference numbers + per-reference amount sums span two columns, so
+    # (like the per-date qty above) they are computed separately and merged
+    # into both aggregate frames.
+    def _refs_and_amounts(df: pd.DataFrame) -> pd.Series:
+        refs_text, amounts_text = payments_by_reference(df["Reference Number"], df["Invoice Amount"])
+        return pd.Series({"hasp_reference_numbers": refs_text,
+                          "hasp_payment_amounts": amounts_text})
+
+    ref_cols = ["hasp_reference_numbers", "hasp_payment_amounts"]
+    per_ref_part = (
+        hasp.groupby(["PO_norm", "Part_norm"], dropna=False)[["Reference Number", "Invoice Amount"]]
+        .apply(_refs_and_amounts).reset_index()
+    )
+    grp_po_part = grp_po_part.merge(per_ref_part, on=["PO_norm", "Part_norm"], how="left")
+    grp_po_part[ref_cols] = grp_po_part[ref_cols].fillna("")
+
+    per_ref_po = (
+        hasp.groupby(["PO_norm"], dropna=False)[["Reference Number", "Invoice Amount"]]
+        .apply(_refs_and_amounts).reset_index()
+    )
+    grp_po_only = grp_po_only.merge(per_ref_po, on=["PO_norm"], how="left")
+    grp_po_only[ref_cols] = grp_po_only[ref_cols].fillna("")
 
     # Build raw line map for per-line matching by (PO_norm, Part_norm)
     hasp_lines_by_po_part = {}
@@ -970,7 +1030,12 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
         else pd.NaT
     )
 
-    ref_numbers = join_unique_text(sel_df["Reference Number"]) if "Reference Number" in sel_df else ""
+    if "Reference Number" in sel_df and "Invoice Amount" in sel_df:
+        ref_numbers, payment_amounts = payments_by_reference(
+            sel_df["Reference Number"], sel_df["Invoice Amount"]
+        )
+    else:
+        ref_numbers, payment_amounts = "", ""
     paid_dates = join_unique_dates(sel_df["Paid Date"]) if "Paid Date" in sel_df else ""
     est_pay_dates = join_unique_dates(sel_df["Est. Paymt. Date"]) if "Est. Paymt. Date" in sel_df else ""
     clearing_numbers = join_unique_text(sel_df["Clearing Number"]) if "Clearing Number" in sel_df else ""
@@ -1018,6 +1083,7 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
         matched_hasp_norm_pos=matched_norm_pos,
         normalization_recovered_po_match=recovered_local,
         hasp_reference_numbers=ref_numbers,
+        hasp_payment_amounts=payment_amounts,
         hasp_paid_dates=paid_dates,
         hasp_est_payment_dates=est_pay_dates,
         hasp_clearing_numbers=clearing_numbers,
@@ -1211,6 +1277,7 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             matched_hasp_norm_pos=best_row.get("matched_hasp_norm_pos", ""),
             normalization_recovered_po_match=recovered,
             hasp_reference_numbers=best_row.get("hasp_reference_numbers", ""),
+            hasp_payment_amounts=str(best_row.get("hasp_payment_amounts", "") or ""),
             hasp_paid_dates=best_row.get("hasp_paid_dates", ""),
             hasp_est_payment_dates=best_row.get("hasp_est_payment_dates", ""),
             hasp_clearing_numbers=best_row.get("hasp_clearing_numbers", ""),
@@ -1245,6 +1312,7 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             matched_hasp_norm_pos=best_row.get("matched_hasp_norm_pos", ""),
             normalization_recovered_po_match=recovered,
             hasp_reference_numbers=best_row.get("hasp_reference_numbers", ""),
+            hasp_payment_amounts=str(best_row.get("hasp_payment_amounts", "") or ""),
             hasp_paid_dates=best_row.get("hasp_paid_dates", ""),
             hasp_clearing_numbers=best_row.get("hasp_clearing_numbers", ""),
             hasp_line_count=int(best_row.get("hasp_line_count", 0)),
@@ -1795,10 +1863,18 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
 # =============================================================================
 # OUTPUT COMMENT BUILDERS
 # =============================================================================
+def comment_payment_amount(row: pd.Series):
+    """Amount(s) to show in payment comments: the per-reference split string
+    when the matched lines carry multiple reference numbers, else the single
+    summed HASP invoice amount."""
+    per_ref = row.get("HASP Payment Amounts", "")
+    per_ref = "" if pd.isna(per_ref) else str(per_ref).strip()
+    return per_ref if per_ref else row.get("HASP Invoice Amount")
+
 def build_h12_paid_comment(row: pd.Series) -> str:
     """Comment for H12 (Paid, Not Offset) rows."""
     po = po_display(row)
-    amount = row.get("HASP Invoice Amount")
+    amount = comment_payment_amount(row)
     paid_date = row.get("HASP Paid Dates", "")
     paid_date_text = paid_date if str(paid_date).strip() else "UNKNOWN DATE"
     ref_text = format_id_list(row.get("HASP Reference Numbers", "")) or "UNKNOWN REFERENCE"
@@ -1821,10 +1897,11 @@ def build_h13_pending_comment(row: pd.Series) -> str:
     Assumption: since a separate planned payment date column was not mapped from HASP,
     the script uses Transaction Due Date as the best available 'will be paid on' date.
     Receipt date comes from HASP AQ. Reference number comes from HASP AE.
-    Amount uses HASP invoice amount.
+    Amount uses the HASP invoice amount, split per reference number when the
+    matched lines carry multiple references.
     """
     po = po_display(row)
-    amount = row.get("HASP Invoice Amount")
+    amount = comment_payment_amount(row)
     planned_value = row.get("HASP Est. Paymt. Dates", row.get("Est. Paymt. Date"))
     planned_dt = pd.to_datetime(planned_value, errors="coerce")
     receipt_dt = pd.to_datetime(row.get("HASP Receipt Date"), errors="coerce")
@@ -2071,6 +2148,10 @@ def match_result_from_output_row(row: pd.Series) -> MatchResult:
         details=row.get("Match Details", ""),
         match_reason=row.get("Match Reason", ""),
         hasp_reference_numbers=row.get("HASP Reference Numbers", ""),
+        hasp_payment_amounts=(
+            "" if pd.isna(row.get("HASP Payment Amounts", ""))
+            else str(row.get("HASP Payment Amounts", ""))
+        ),
         hasp_paid_dates=row.get("HASP Paid Dates", ""),
         hasp_est_payment_dates=row.get("HASP Est. Paymt. Dates", ""),
         hasp_clearing_numbers=row.get("HASP Clearing Numbers", ""),
@@ -2160,6 +2241,7 @@ def process_workbook(input_file: str,
             "Matched HASP Raw POs": match.matched_hasp_raw_pos,
             "Matched HASP Normalized POs": match.matched_hasp_norm_pos,
             "HASP Reference Numbers": match.hasp_reference_numbers,
+            "HASP Payment Amounts": match.hasp_payment_amounts,
             "HASP Paid Dates": match.hasp_paid_dates,
             "HASP Est. Paymt. Dates": match.hasp_est_payment_dates,
             "HASP Clearing Numbers": match.hasp_clearing_numbers,
