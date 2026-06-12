@@ -1811,8 +1811,15 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
 
         # H22 — line trashed: deletion indicator 'L' marks the SAP line as
         # deleted/credited, so a credit note must be requested instead.
-        if "L" in sap_deletion_indicators:
-            return CAT_H22_CREDIT_NOTE, "SAP deletion indicator 'L' present; request credit note."
+        # NOT when a non-deleted line exists for the material: a deleted
+        # duplicate with a good replacement line is not a credit-note case
+        # (the indicators are aggregated per PO, so 'L' alone can come from
+        # the replaced duplicate).
+        if "L" in sap_deletion_indicators and not is_trueish(row.get("SAP Non-Deleted Material Line Exists")):
+            return CAT_H22_CREDIT_NOTE, (
+                "SAP deletion indicator 'L' present and no non-deleted SAP line exists "
+                "for the material; request credit note."
+            )
 
     # ------------------------
     # Pricing branches (H21 / H11 additional / H04) and payment branches
@@ -2220,9 +2227,16 @@ def build_sap_fields(row: pd.Series,
 
     # Per-line ME2N aggregation: match by PO+Material and Document Date >= Invoice Date
     match_df = pd.DataFrame()
+    good_material_line = False
     if po_left10 and part_norm and po_left10 in me2n_rows_by_po:
         sub = me2n_rows_by_po[po_left10]
         mat_ok = sub["Material_part_norm"].astype(str).eq(str(part_norm))
+        # A non-deleted line for the material counts regardless of document
+        # date: a good replacement line means the deleted duplicate must not
+        # drive a credit-note categorization.
+        good_material_line = bool(
+            (sub.loc[mat_ok, "Deletion Indicator_norm"].fillna("").astype(str).str.strip() == "").any()
+        )
         if pd.notna(invoice_dt):
             date_ok = sub["Document Date"] >= invoice_dt
         else:
@@ -2242,6 +2256,7 @@ def build_sap_fields(row: pd.Series,
         "SAP Release Indicators": sap_row.get("sap_release_indicators", ""),
         "SAP Release Strategies": sap_row.get("sap_release_strategies", ""),
         "SAP Deletion Indicators": sap_row.get("sap_deletion_indicators", ""),
+        "SAP Non-Deleted Material Line Exists": good_material_line,
         "SAP Line Count": sap_row.get("sap_line_count", np.nan),
         "SAP Distinct Material Count": sap_row.get("sap_distinct_material_count", np.nan),
         "SAP PO Found (left10)": sap_po_found_left10,

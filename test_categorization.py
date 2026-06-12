@@ -199,6 +199,9 @@ TX_ROWS = [
     # must not leak into pending/paid comments
     dict(po="A100000046", invoice_no="REF6", part="REF-6", qty=6, price=5.0, total=30.0),
     dict(po="A100000047", invoice_no="REF7", part="REF-7", qty=6, price=5.0, total=30.0),
+    # CRD3: deleted duplicate me2n line plus a good replacement line for the
+    # same material -> NOT a credit note
+    dict(po="A100000048", invoice_no="CRD3", part="CRD-3", qty=10, price=5.0, total=50.0),
 ]
 
 HASP_ROWS = [
@@ -289,6 +292,8 @@ HASP_ROWS = [
     dict(po="A100000047", part="REF-7", qty=2, price=5.0, amount=10.0, ref=8851, clearing=5100000406.0),
     dict(po="A100000047", part="REF-7", qty=2, price=5.0, amount=10.0, ref=8851, clearing=5100000406.0),
     dict(po="A100000047", part="REF-7", qty=0, price=0.0, amount=0.0, ref=8852, clearing=5100000406.0),
+    # CRD3: clean HASP order for the duplicate-part credit-note exception
+    dict(po="A100000048", part="CRD-3", qty=10, price=5.0, amount=50.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -319,6 +324,11 @@ ME2N_ROWS = [
     dict(po="A100000011", material="CRD-1", ordered=5, tbd=0, tbi=0, deletion="L"),
     # 'X' is NOT the credit-note indicator and must not trigger H22
     dict(po="A100000012", material="CRD-2", ordered=5, tbd=0, tbi=0, deletion="X"),
+    # Duplicate part: old line deleted ('L') + good replacement line for the
+    # SAME material -> the good line wins, no credit note (ordered sums to
+    # the invoice qty so the SAP follow-up block is entered)
+    dict(po="A100000048", material="CRD-3", ordered=5, tbd=0, tbi=0, deletion="L"),
+    dict(po="A100000048", material="CRD-3", ordered=5, tbd=0, tbi=0),
     # Invoice requested: GR complete, still to be invoiced
     dict(po="A100000013", material="IRQ-1", ordered=5, tbd=0, tbi=4),
     # Summary/blanket PO: >2 lines, all without material
@@ -460,6 +470,20 @@ class CategorizationTests(unittest.TestCase):
         r = self.row("CRD2")
         self.assertNotEqual(r["Category"], ct.CAT_H22_CREDIT_NOTE)
         self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+    def test_no_credit_note_when_good_material_line_exists(self):
+        """A deleted duplicate line ('L') with a non-deleted replacement line
+        for the same material is not a credit-note case: the row routes to
+        the payment branch instead."""
+        r = self.row("CRD3")
+        self.assertNotEqual(r["Category"], ct.CAT_H22_CREDIT_NOTE)
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        self.assertTrue(bool(r["SAP Non-Deleted Material Line Exists"]))
+
+    def test_credit_note_row_has_no_good_material_line(self):
+        """CRD1's only me2n line is the deleted one, so the good-line flag is
+        False and H22 still fires (guarded by the existing CRD1 test)."""
+        self.assertFalse(bool(self.row("CRD1")["SAP Non-Deleted Material Line Exists"]))
 
     def test_invoice_requested_when_gr_complete_and_tbi_open(self):
         """GR complete (TBD=0) with 4 still to be invoiced -> H16."""
