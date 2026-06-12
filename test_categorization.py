@@ -195,6 +195,10 @@ TX_ROWS = [
     dict(po="A100000044", invoice_no="PM2", part="", qty=5, price=5.0, total=25.0),
     # PM3: like PM1 but HASP shows a clearing number with a covering payment
     dict(po="A100000045", invoice_no="PM3", part="PM-3", qty=5, price=5.0, total=25.0),
+    # REF6/REF7: a zero-qty HASP line under its own reference (fee/adjustment)
+    # must not leak into pending/paid comments
+    dict(po="A100000046", invoice_no="REF6", part="REF-6", qty=6, price=5.0, total=30.0),
+    dict(po="A100000047", invoice_no="REF7", part="REF-7", qty=6, price=5.0, total=30.0),
 ]
 
 HASP_ROWS = [
@@ -273,6 +277,18 @@ HASP_ROWS = [
     dict(po="A100000044", part="PM-2X", qty=5, price=5.0, amount=25.0),
     # PM3: different part but qty/amount tie out AND the payment cleared
     dict(po="A100000045", part="PM-3X", qty=5, price=5.0, amount=25.0, clearing=5100000405.0),
+    # REF6: three 2-qty lines under one reference (defeats single/pair subset
+    # search -> aggregate path) plus a ZERO-qty line under reference 8842;
+    # 8842 is not part of the qty invoiced and must stay out of the comment
+    dict(po="A100000046", part="REF-6", qty=2, price=5.0, amount=10.0, ref=8841),
+    dict(po="A100000046", part="REF-6", qty=2, price=5.0, amount=10.0, ref=8841),
+    dict(po="A100000046", part="REF-6", qty=2, price=5.0, amount=10.0, ref=8841),
+    dict(po="A100000046", part="REF-6", qty=0, price=0.0, amount=0.0, ref=8842),
+    # REF7: same shape but paid (clearing) -> PAID comment must also skip 8852
+    dict(po="A100000047", part="REF-7", qty=2, price=5.0, amount=10.0, ref=8851, clearing=5100000406.0),
+    dict(po="A100000047", part="REF-7", qty=2, price=5.0, amount=10.0, ref=8851, clearing=5100000406.0),
+    dict(po="A100000047", part="REF-7", qty=2, price=5.0, amount=10.0, ref=8851, clearing=5100000406.0),
+    dict(po="A100000047", part="REF-7", qty=0, price=0.0, amount=0.0, ref=8852, clearing=5100000406.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -722,6 +738,29 @@ class CategorizationTests(unittest.TestCase):
         self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
         self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
 
+    # ----- References not part of the invoiced qty stay out of comments -----
+
+    def test_pending_comment_excludes_zero_qty_reference(self):
+        """A zero-qty line under its own reference (fee/adjustment) is not
+        part of the shipment: the pending comment quotes only the
+        qty-carrying reference and its amount."""
+        r = self.row("REF6")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        comment = r["Output Comment"]
+        self.assertIn("8841", comment)
+        self.assertNotIn("8842", comment)
+        self.assertIn("$30.00", comment)
+
+    def test_paid_comment_excludes_zero_qty_reference(self):
+        """Same shape but cleared: the PAID comment also skips the
+        zero-qty reference."""
+        r = self.row("REF7")
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        comment = r["Output Comment"]
+        self.assertIn("8851", comment)
+        self.assertNotIn("8852", comment)
+        self.assertIn("$30.00", comment)
+
     # ----- Output comments are populated and dynamic for every category -----
 
     def test_every_row_has_an_output_comment(self):
@@ -764,6 +803,31 @@ class PaymentsByReferenceTests(unittest.TestCase):
         refs, amounts = ct.payments_by_reference(["A", "B"], [float("nan"), 20])
         self.assertEqual(refs, "A & B")
         self.assertEqual(amounts, "0.0 & 20.0")
+
+    def test_zero_qty_reference_excluded_when_qtys_given(self):
+        """A reference contributing no quantity is not part of the invoiced
+        shipment; the surviving reference keeps its aligned amount even when
+        it is the only one left."""
+        self.assertEqual(
+            ct.payments_by_reference(["A", "B"], [30.0, 7.0], [6, 0]),
+            ("A", "30.0"),
+        )
+
+    def test_all_zero_qty_references_are_kept(self):
+        """When no reference carries quantity there is nothing to prefer:
+        all references are kept, as without the filter."""
+        self.assertEqual(
+            ct.payments_by_reference(["A", "B"], [10.0, 7.0], [0, 0]),
+            ("A & B", "10.0 & 7.0"),
+        )
+
+    def test_zero_qty_blank_reference_no_longer_blocks_split(self):
+        """A blank-reference line without quantity is ignored, so the
+        qty-carrying references still split their amounts."""
+        self.assertEqual(
+            ct.payments_by_reference(["A", None, "B"], [10.0, 3.0, 20.0], [2, 0, 4]),
+            ("A & B", "10.0 & 20.0"),
+        )
 
 
 class HaspPaymentStatusTests(unittest.TestCase):

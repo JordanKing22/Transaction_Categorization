@@ -345,7 +345,7 @@ def join_unique_text(values) -> str:
         unique.append(s)
     return " & ".join(unique)
 
-def payments_by_reference(refs, amounts) -> Tuple[str, str]:
+def payments_by_reference(refs, amounts, qtys=None) -> Tuple[str, str]:
     """Aggregate matched HASP payment lines per reference number.
 
     refs and amounts are equal-length iterables taken from the same lines.
@@ -354,30 +354,52 @@ def payments_by_reference(refs, amounts) -> Tuple[str, str]:
     '5100123456' collapse into one reference; amounts are summed within each
     reference bucket (NaN amounts count as 0), first-seen order preserved.
 
+    qtys: optional equal-length quantity iterable from the same lines. When
+    given, a reference whose lines contribute no quantity is not part of the
+    shipment being invoiced (a fee/adjustment/other-invoice line) and is
+    excluded — unless no reference carries quantity at all, in which case all
+    are kept. Blank-reference lines without quantity are likewise ignored.
+
     Returns (refs_text, amounts_text), both ' & '-joined:
       - refs_text: the distinct non-blank normalized references.
       - amounts_text: one summed amount per reference, aligned 1:1 with
         refs_text — or '' when a per-reference split is not warranted
         (fewer than two distinct references, or blank-reference lines mixed
         in, which would misalign amounts against the displayed references).
-        Callers fall back to the single summed total when it is ''.
+        Callers fall back to the single summed total when it is '', so when
+        the quantity filter excluded a reference the split is kept even for
+        a single survivor (the summed total would re-include the excluded
+        amounts).
     """
     keys = []
     sums = {}
+    qty_sums = {}
     has_blank_ref = False
-    for r, a in zip(refs, amounts):
+    qty_list = None if qtys is None else [to_num(q) for q in qtys]
+    for i, (r, a) in enumerate(zip(refs, amounts)):
+        q = qty_list[i] if qty_list is not None else np.nan
         key = "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
         if not key:
-            has_blank_ref = True
+            if qty_list is None or (not pd.isna(q) and abs(q) > QTY_TOL):
+                has_blank_ref = True
             continue
         if key not in sums:
             keys.append(key)
             sums[key] = 0.0
+            qty_sums[key] = 0.0
         amt = to_num(a)
         if not pd.isna(amt):
             sums[key] += amt
+        if not pd.isna(q):
+            qty_sums[key] += q
+    dropped = False
+    if qty_list is not None:
+        carrying = [k for k in keys if abs(qty_sums[k]) > QTY_TOL]
+        if carrying and len(carrying) < len(keys):
+            keys = carrying
+            dropped = True
     refs_text = " & ".join(keys)
-    if len(keys) < 2 or has_blank_ref:
+    if has_blank_ref or (len(keys) < 2 and not dropped):
         return refs_text, ""
     return refs_text, " & ".join(str(sums[k]) for k in keys)
 
@@ -880,7 +902,7 @@ def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None)
     # an extra groupby level; the reference aggregates span multiple
     # columns): computed per key level and merged into the aggregate frames.
     def _ref_aggregates(df: pd.DataFrame) -> pd.Series:
-        refs_text, amounts_text = payments_by_reference(df["Reference Number"], df["Invoice Amount"])
+        refs_text, amounts_text = payments_by_reference(df["Reference Number"], df["Invoice Amount"], df["Qty"])
         return pd.Series({
             "hasp_reference_numbers": refs_text,
             "hasp_payment_amounts": amounts_text,
@@ -900,7 +922,7 @@ def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None)
             .rename("hasp_max_same_date_qty").reset_index()
         )
         per_ref = (
-            hasp.groupby(keys, dropna=False)[["Reference Number", "Invoice Amount", "Receipt Date"]]
+            hasp.groupby(keys, dropna=False)[["Reference Number", "Invoice Amount", "Receipt Date", "Qty"]]
             .apply(_ref_aggregates).reset_index()
         )
         grp = grp.merge(per_date, on=keys, how="left").merge(per_ref, on=keys, how="left")
@@ -1054,7 +1076,7 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
     receipt_date = sel_df["_receipt_dt"].max()
 
     ref_numbers, payment_amounts = payments_by_reference(
-        sel_df["Reference Number"], sel_df["Invoice Amount"]
+        sel_df["Reference Number"], sel_df["Invoice Amount"], sel_df["Qty"]
     )
 
     max_same_date_qty = (
