@@ -187,6 +187,12 @@ TX_ROWS = [
     dict(po="A100000039", invoice_no="DUP8", part="DUP-4", qty=6, price=5.0, total=35.0),
     # ERS via effective price: unit price matches contract, amount/qty short
     dict(po="A100000040", invoice_no="ERS5", part="ERS-5", qty=5, price=12.0, total=60.0),
+    # MRF1/MRF2: multi-reference flag — same vs different GR dates
+    dict(po="A100000041", invoice_no="MRF1", part="MRF-1", qty=10, price=5.0, total=50.0),
+    dict(po="A100000042", invoice_no="MRF2", part="MRF-2", qty=10, price=5.0, total=50.0),
+    # PM1/PM2: part-mismatch flag — different part vs blank input part
+    dict(po="A100000043", invoice_no="PM1", part="PM-1", qty=5, price=5.0, total=25.0),
+    dict(po="A100000044", invoice_no="PM2", part="", qty=5, price=5.0, total=25.0),
 ]
 
 HASP_ROWS = [
@@ -253,6 +259,16 @@ HASP_ROWS = [
     dict(po="A100000039", part="DUP-4", qty=10, price=5.0, amount=50.0),
     # ERS-5: unit price equals contract (12.00) but amount/qty = 10.00
     dict(po="A100000040", part="ERS-5", qty=5, price=12.0, amount=50.0),
+    # MRF1: one delivery (4+6) billed under TWO references on the SAME GR date
+    dict(po="A100000041", part="MRF-1", qty=4, price=5.0, amount=20.0, ref=8901, receipt="2025-06-05"),
+    dict(po="A100000041", part="MRF-1", qty=6, price=5.0, amount=30.0, ref=8902, receipt="2025-06-05"),
+    # MRF2: two references but on DIFFERENT GR dates -> not flagged
+    dict(po="A100000042", part="MRF-2", qty=4, price=5.0, amount=20.0, ref=8911, receipt="2025-06-05"),
+    dict(po="A100000042", part="MRF-2", qty=6, price=5.0, amount=30.0, ref=8912, receipt="2025-06-20"),
+    # PM1: HASP carries a genuinely different part on the same PO
+    dict(po="A100000043", part="PM-1X", qty=5, price=5.0, amount=25.0),
+    # PM2: PO-only match where the input part is blank (missing, not different)
+    dict(po="A100000044", part="PM-2X", qty=5, price=5.0, amount=25.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -643,6 +659,48 @@ class CategorizationTests(unittest.TestCase):
         self.assertIn("below the contract price", r["Reason"])
         self.assertIn("below qty x contract", r["Output Comment"])
         self.assertIn("$50.00", r["Output Comment"])
+
+    # ----- Flag columns: multi-reference GR dates, HASP/input part mismatch -----
+
+    def test_multi_ref_same_gr_date_flagged(self):
+        """Two reference numbers billed against the same receipt date within
+        one delivery match (line-subset path) -> flag set."""
+        r = self.row("MRF1")
+        self.assertTrue(bool(r["Multiple References Same GR Date"]))
+
+    def test_multi_ref_different_gr_dates_not_flagged(self):
+        """Two references on different receipt dates -> no flag."""
+        r = self.row("MRF2")
+        self.assertFalse(bool(r["Multiple References Same GR Date"]))
+
+    def test_single_ref_same_gr_date_not_flagged(self):
+        """Repeated lines under ONE reference on the same date -> no flag."""
+        r = self.row("REF3")
+        self.assertFalse(bool(r["Multiple References Same GR Date"]))
+
+    def test_multi_ref_same_gr_date_flagged_on_aggregate_match(self):
+        """Three references, three lines, one receipt date (aggregated-group
+        path) -> flag set."""
+        r = self.row("REF5")
+        self.assertTrue(bool(r["Multiple References Same GR Date"]))
+
+    def test_part_mismatch_flagged_on_po_only_match(self):
+        """Input part PM-1 vs HASP part PM-1X on the same PO -> flag set."""
+        r = self.row("PM1")
+        self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertTrue(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+
+    def test_part_mismatch_not_flagged_when_input_part_blank(self):
+        """Blank input part is missing, not different -> no flag."""
+        r = self.row("PM2")
+        self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertFalse(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+
+    def test_no_flags_on_clean_po_part_match(self):
+        """A normal PO+Part match raises neither flag."""
+        r = self.row("PAY1")
+        self.assertFalse(bool(r["Multiple References Same GR Date"]))
+        self.assertFalse(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
 
     # ----- Output comments are populated and dynamic for every category -----
 

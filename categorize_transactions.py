@@ -231,6 +231,9 @@ class MatchResult:
     # distinguishes genuine same-date over-receipt from later shipments
     # aggregated into the same PO/part group.
     hasp_max_same_date_qty: Optional[float] = None
+    # True when the matched lines bill two or more distinct reference
+    # numbers against a single goods-receipt date.
+    hasp_multi_ref_same_gr_date: bool = False
 
 # =============================================================================
 # TEXT / NUMBER NORMALIZATION HELPERS
@@ -377,6 +380,18 @@ def payments_by_reference(refs, amounts) -> Tuple[str, str]:
     if len(keys) < 2 or has_blank_ref:
         return refs_text, ""
     return refs_text, " & ".join(str(sums[k]) for k in keys)
+
+def multiple_refs_same_gr_date(receipt_dates, refs) -> bool:
+    """True when any single goods-receipt date among the lines carries two or
+    more distinct non-blank reference numbers (undated lines form one
+    bucket). Reference keys are normalized like payments_by_reference."""
+    refs_by_date: Dict[Any, set] = {}
+    for d, r in zip(receipt_dates, refs):
+        key = "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+        if not key:
+            continue
+        refs_by_date.setdefault(pd.to_datetime(d, errors="coerce"), set()).add(key)
+    return any(len(ks) >= 2 for ks in refs_by_date.values())
 
 def first_nonna(values):
     """First non-NaN value, else NaN (group-aggregation helper)."""
@@ -847,12 +862,17 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
     )
 
     # Per-key extras that named aggs can't express (max same-date qty spans
-    # an extra groupby level; refs + per-reference amounts span two columns):
-    # computed per key level and merged into the aggregate frames.
-    def _refs_and_amounts(df: pd.DataFrame) -> pd.Series:
+    # an extra groupby level; the reference aggregates span multiple
+    # columns): computed per key level and merged into the aggregate frames.
+    def _ref_aggregates(df: pd.DataFrame) -> pd.Series:
         refs_text, amounts_text = payments_by_reference(df["Reference Number"], df["Invoice Amount"])
-        return pd.Series({"hasp_reference_numbers": refs_text,
-                          "hasp_payment_amounts": amounts_text})
+        return pd.Series({
+            "hasp_reference_numbers": refs_text,
+            "hasp_payment_amounts": amounts_text,
+            "hasp_multi_ref_same_gr_date": multiple_refs_same_gr_date(
+                df["Receipt Date"], df["Reference Number"]
+            ),
+        })
 
     ref_cols = ["hasp_reference_numbers", "hasp_payment_amounts"]
     merged_levels = []
@@ -865,11 +885,12 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
             .rename("hasp_max_same_date_qty").reset_index()
         )
         per_ref = (
-            hasp.groupby(keys, dropna=False)[["Reference Number", "Invoice Amount"]]
-            .apply(_refs_and_amounts).reset_index()
+            hasp.groupby(keys, dropna=False)[["Reference Number", "Invoice Amount", "Receipt Date"]]
+            .apply(_ref_aggregates).reset_index()
         )
         grp = grp.merge(per_date, on=keys, how="left").merge(per_ref, on=keys, how="left")
         grp[ref_cols] = grp[ref_cols].fillna("")
+        grp["hasp_multi_ref_same_gr_date"] = grp["hasp_multi_ref_same_gr_date"].fillna(False).astype(bool)
         merged_levels.append(grp)
     grp_po_part, grp_po_only = merged_levels
 
@@ -1056,6 +1077,9 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
         hasp_part_norm=str(sel_df["Part_norm"].iloc[0] or ""),
         hasp_part_raw_text=first_nonblank_norm_text(sel_df["Part Number"]),
         hasp_max_same_date_qty=max_same_date_qty,
+        hasp_multi_ref_same_gr_date=multiple_refs_same_gr_date(
+            sel_df["Receipt Date"], sel_df["Reference Number"]
+        ),
     )
 
 
@@ -1233,6 +1257,7 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
         hasp_clearing_numbers=best_row.get("hasp_clearing_numbers", ""),
         hasp_line_count=int(best_row.get("hasp_line_count", 0)),
         hasp_max_same_date_qty=best_row.get("hasp_max_same_date_qty"),
+        hasp_multi_ref_same_gr_date=bool(best_row.get("hasp_multi_ref_same_gr_date", False)),
     )
 
     if match_type_used == MATCH_PO_PART:
@@ -2307,6 +2332,16 @@ def process_workbook(input_file: str,
             "HASP Part Norm": match.hasp_part_norm,
             "HASP Part Raw Text": match.hasp_part_raw_text,
             "HASP Max Same-Date Qty": match.hasp_max_same_date_qty,
+            "Multiple References Same GR Date": match.hasp_multi_ref_same_gr_date,
+            # True part difference only: a PO-only fallback with a part on
+            # both sides means the input part is not among the PO's HASP
+            # parts (PO+Part matches are equal by construction; a blank part
+            # on either side is missing, not different).
+            "Part Number Mismatch (HASP vs BDSI)": bool(
+                match.match_type == MATCH_PO_ONLY
+                and str(row.get("Part_norm") or "").strip()
+                and match.hasp_distinct_part_count > 0
+            ),
         })
         output_row.update(build_sap_fields(row, sap_po_set, me2n_by_po, me2n_rows_by_po))
         output_row.update(build_fbl1n_fields(row.get("InvoiceKey_norm", ""), fbl1n_index))
