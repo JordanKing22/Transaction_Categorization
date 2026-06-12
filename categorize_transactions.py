@@ -1131,7 +1131,10 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
     Subset-aware matching within a (PO, Part) group of HASP lines:
       1. a single line with exact qty (chosen by receipt-date proximity), else
       2. a two-line combination whose qty sum equals the transaction qty
-         (only attempted for small groups, to keep it fast).
+         (only attempted for small groups, to keep it fast), else
+      3. a single line with exact qty received BEFORE the invoice date
+         (delivered before invoiced — exact qty on the matched part only).
+    Attempts 1 and 2 only consider receipts on/after the invoice date.
     Returns (selected lines, reason) or (None, "") when no subset matches.
     """
     df = lines_df
@@ -1183,6 +1186,23 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
             return (
                 df.loc[best_pair],
                 "Matched on normalized PO + Part using two HASP lines whose Qty sum equals the transaction Qty.",
+            )
+
+    # 3) DELIVERED BEFORE INVOICED (last resort): the date filter above
+    # excluded receipts before the invoice date, but a PO can be delivered
+    # before it is invoiced. Accept one of those lines only on the strictest
+    # evidence — a single line with the exact invoice qty. Lines with no
+    # receipt date stay excluded (an unknown date is not evidence of early
+    # delivery); among several candidates the latest receipt (closest to the
+    # invoice date) wins.
+    if pd.notna(inv_dt) and not pd.isna(qty_n):
+        earlier = lines_df[lines_df["_receipt_dt"] < inv_dt]
+        exact = earlier[(earlier["_qty_f"] - float(qty_n)).abs() <= QTY_TOL]
+        if not exact.empty:
+            chosen = exact.loc[[exact["_receipt_dt"].idxmax()]]
+            return chosen, (
+                "Matched on normalized PO + Part using a single HASP line with exact Qty "
+                "received before the invoice date (delivered before invoiced)."
             )
 
     return None, ""
@@ -2358,6 +2378,9 @@ def process_workbook(input_file: str,
     for _, row in tx.iterrows():
         match = match_transaction(row, indexes)
 
+        row_inv_dt = pd.to_datetime(row.get("Invoice Date"), errors="coerce")
+        row_receipt_dt = pd.to_datetime(match.hasp_receipt_date, errors="coerce") if match.found else pd.NaT
+
         output_row = row.to_dict()
         output_row.update({
             "Transaction Sheet": resolved_tx_sheet,
@@ -2396,6 +2419,11 @@ def process_workbook(input_file: str,
                 match.match_type == MATCH_PO_ONLY
                 and str(row.get("Part_norm") or "").strip()
                 and match.hasp_distinct_part_count > 0
+            ),
+            # The matched goods receipt predates the invoice (delivered
+            # before invoiced); informational, the categories still apply.
+            "Delivered Before Invoiced": bool(
+                pd.notna(row_receipt_dt) and pd.notna(row_inv_dt) and row_receipt_dt < row_inv_dt
             ),
         })
         output_row.update(build_sap_fields(row, sap_po_set, me2n_by_po, me2n_rows_by_po))

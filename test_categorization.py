@@ -202,7 +202,15 @@ TX_ROWS = [
     # CRD3: deleted duplicate me2n line plus a good replacement line for the
     # same material -> NOT a credit note
     dict(po="A100000048", invoice_no="CRD3", part="CRD-3", qty=10, price=5.0, total=50.0),
+    # DBI1-DBI3: PO delivered before it was invoiced — matched only on exact
+    # qty + matching part (DBI2 has no exact-qty line and must NOT match)
+    dict(po="A100000049", invoice_no="DBI1", part="DBI-1", qty=5, price=5.0, total=25.0),
+    dict(po="A100000050", invoice_no="DBI2", part="DBI-2", qty=9, price=5.0, total=45.0),
+    dict(po="A100000051", invoice_no="DBI3", part="DBI-3", qty=5, price=5.0, total=25.0),
 ]
+
+# Receipt date strictly before INVOICE_DATE for the delivered-before-invoiced rows
+EARLY_RECEIPT_DATE = "2025-05-20"
 
 HASP_ROWS = [
     dict(po="A100000001", part="ERS-1", qty=5, price=10.0, amount=50.0),
@@ -294,6 +302,17 @@ HASP_ROWS = [
     dict(po="A100000047", part="REF-7", qty=0, price=0.0, amount=0.0, ref=8852, clearing=5100000406.0),
     # CRD3: clean HASP order for the duplicate-part credit-note exception
     dict(po="A100000048", part="CRD-3", qty=10, price=5.0, amount=50.0),
+    # DBI1: exact-qty line received BEFORE the invoice date + an unrelated
+    # later line -> the early line is the delivery, pending payment
+    dict(po="A100000049", part="DBI-1", qty=5, price=5.0, amount=25.0, ref=8861, receipt="2025-05-20"),
+    dict(po="A100000049", part="DBI-1", qty=3, price=5.0, amount=15.0, ref=8862),
+    # DBI2 (control): early line qty 4 does not equal the invoiced 9 ->
+    # no delivered-before-invoiced match, stays an incorrect quantity
+    dict(po="A100000050", part="DBI-2", qty=4, price=5.0, amount=20.0, ref=8871, receipt="2025-05-20"),
+    dict(po="A100000050", part="DBI-2", qty=3, price=5.0, amount=15.0, ref=8872),
+    # DBI3: like DBI1 but cleared -> PAID
+    dict(po="A100000051", part="DBI-3", qty=5, price=5.0, amount=25.0, ref=8881, receipt="2025-05-20", clearing=5100000407.0),
+    dict(po="A100000051", part="DBI-3", qty=3, price=5.0, amount=15.0, ref=8882, clearing=5100000407.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -741,10 +760,38 @@ class CategorizationTests(unittest.TestCase):
         self.assertFalse(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
 
     def test_no_flags_on_clean_po_part_match(self):
-        """A normal PO+Part match raises neither flag."""
+        """A normal PO+Part match raises no flag."""
         r = self.row("PAY1")
         self.assertFalse(bool(r["Multiple References Same GR Date"]))
         self.assertFalse(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+        self.assertFalse(bool(r["Delivered Before Invoiced"]))
+
+    # ----- Delivered before invoiced (exact qty + matching part only) -----
+
+    def test_delivered_before_invoiced_exact_qty_is_pending(self):
+        """A line with the exact invoice qty received BEFORE the invoice date
+        is the delivery: the row routes to Payment Pending, the flag is set,
+        and the comment is scoped to that line's reference only."""
+        r = self.row("DBI1")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        self.assertTrue(bool(r["Delivered Before Invoiced"]))
+        self.assertIn("delivered before invoiced", str(r["Match Reason"]))
+        comment = r["Output Comment"]
+        self.assertIn("8861", comment)
+        self.assertNotIn("8862", comment)
+        self.assertIn("$25.00", comment)
+
+    def test_no_early_match_without_exact_qty(self):
+        """Without an exact-qty line, early receipts stay excluded: the row
+        keeps its incorrect-quantity categorization."""
+        r = self.row("DBI2")
+        self.assertEqual(r["Category"], ct.CAT_H05_INCORRECT_QTY)
+        self.assertFalse(bool(r["Delivered Before Invoiced"]))
+
+    def test_delivered_before_invoiced_with_clearing_is_paid(self):
+        r = self.row("DBI3")
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        self.assertTrue(bool(r["Delivered Before Invoiced"]))
 
     # ----- PO-only matches with qty + amount agreement route to payment -----
 
