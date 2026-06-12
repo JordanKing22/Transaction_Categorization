@@ -3,7 +3,17 @@
 Reconcile emailed invoices (folder of .xlsx files) vs SUMMARY ACCTS and HASP workbooks.
 
 UPDATED per request:
-- Emailed totals: sum Consolidated!T18 through T(last non-empty row based on column D), inclusive.
+- Emailed totals: read each emailed file's 'Summary' tab — the value in the
+  'USD Total' column on the 'Grand Total' row. If the Summary tab (or those
+  cells) can't be found, fall back to the previous method (sum the
+  Consolidated 'USD Total' column, rows 18..last non-empty in column D) and
+  flag the fallback in the new 'Emailed Amount Source' column.
+- Secondary line-item check (optional, --fbl1n): each emailed file's
+  Consolidated sheet lists invoice numbers in column A from row 17 down with
+  dates in column E. Each is looked up in the FBL1N export (matched by
+  normalized invoice number) and the Consolidated date is compared against
+  the FBL1N Document Date with a +/- 7 day tolerance. Results go to a third
+  output sheet, 'Line_Item_Check'.
 - Filter output to only include invoice keys present in an email list workbook/sheet.
 - Write outputs to a sheet named 'recon' in the output workbook (and keep 'Exceptions' as a second sheet).
 
@@ -27,16 +37,18 @@ Decision notes:
 - If hasp total < emailed total: "Underpayment"
 
 Outputs:
-- Excel file with two sheets:
+- Excel file with up to three sheets:
   1) "recon" — per-invoice amounts, deltas, notes, line counts, PO info, HASP paid details (FILTERED to email list if provided)
   2) "Exceptions" — subset where anything mismatches or data missing
+  3) "Line_Item_Check" — per line-item invoice vs FBL1N (only when --fbl1n is provided)
 
 Usage:
-python reconcile_invoices.py \
+python categorize_summary_accts.py \
     --emailed-folder "path" \
     --summary "SUMMARY ACCTS.xlsx" \
     --hasp "HASP.xlsx" \
     --out "recon_report.xlsx" \
+    [--fbl1n "FBL1N.xlsx"] \
     [--email-list "WorkbookWithList.xlsx" --email-sheet "recon" --email-column "A" --email-start-row 2]
 """
 
@@ -147,19 +159,131 @@ def read_email_list_keys(
 
 
 # ---------------------------
+# Summary tab (preferred emailed amount source)
+# ---------------------------
+
+# Values for the 'Emailed Amount Source' report column
+SOURCE_SUMMARY_TAB = "Summary tab (USD Total @ Grand Total)"
+SOURCE_CONSOLIDATED_FALLBACK = "Consolidated sum (fallback - Summary tab not found)"
+
+
+def _norm_label(value: Any) -> str:
+    """Normalize a header/label cell: lowercase with all whitespace removed."""
+    if value is None:
+        return ""
+    return "".join(str(value).strip().split()).lower()
+
+
+def read_summary_tab_grand_total(wb) -> Optional[float]:
+    """
+    Read the emailed amount from the workbook's 'Summary' tab: the value in
+    the 'USD Total' column on the 'Grand Total' row.
+
+    Lookup is label-based, not fixed-cell: the sheet is scanned for a cell
+    reading 'Grand Total' and a header reading 'USD Total' (case-insensitive,
+    whitespace ignored), and the amount is taken at their intersection. If no
+    'USD Total' header exists, the first numeric cell to the right of the
+    Grand Total label is used. Returns None when the tab or the cells cannot
+    be found, so the caller can fall back to the Consolidated sum.
+    """
+    ws = None
+    for sh in wb.worksheets:
+        if sh.title.strip().lower() == "summary":
+            ws = sh
+            break
+    if ws is None:
+        candidates = [sh for sh in wb.worksheets if "summary" in sh.title.strip().lower()]
+        if candidates:
+            ws = candidates[0]
+    if ws is None:
+        return None
+
+    # Locate the 'Grand Total' label and the 'USD Total' header anywhere on the tab
+    grand_row = None
+    grand_col = None
+    usd_col = None
+    max_col = min(ws.max_column, 40)
+    for r in range(1, ws.max_row + 1):
+        for c in range(1, max_col + 1):
+            norm = _norm_label(ws.cell(row=r, column=c).value)
+            if norm == "grandtotal" and grand_row is None:
+                grand_row, grand_col = r, c
+            elif norm == "usdtotal" and usd_col is None:
+                usd_col = c
+    if grand_row is None:
+        return None
+
+    # Preferred: the USD Total column on the Grand Total row
+    if usd_col is not None:
+        val = ws.cell(row=grand_row, column=usd_col).value
+        if val not in (None, ""):
+            return coerce_number(val)
+
+    # Fallback: first numeric-looking cell to the right of the Grand Total label
+    for c in range(grand_col + 1, max_col + 1):
+        raw = ws.cell(row=grand_row, column=c).value
+        if raw in (None, ""):
+            continue
+        s = str(raw).strip().replace(",", "").replace("$", "")
+        if s.startswith("(") and s.endswith(")"):
+            s = "-" + s[1:-1]
+        try:
+            return float(s)
+        except ValueError:
+            continue
+    return None
+
+
+# ---------------------------
+# Consolidated line items (for the FBL1N secondary check)
+# ---------------------------
+
+LINE_ITEM_START_ROW = 17
+
+
+def read_consolidated_line_items(ws) -> List[Dict[str, Any]]:
+    """
+    Collect line-item invoices from a Consolidated sheet: invoice numbers in
+    column A from row 17 down (to the last non-empty cell in A), with the
+    line date taken from column E on the same row.
+    """
+    items: List[Dict[str, Any]] = []
+    last = find_last_nonempty_in_column(ws, col_letter="A", start_row=LINE_ITEM_START_ROW)
+    if last is None:
+        return items
+    col_e = column_index_from_string("E")
+    for r in range(LINE_ITEM_START_ROW, last + 1):
+        inv = ws.cell(row=r, column=1).value
+        if inv is None or str(inv).strip() == "":
+            continue
+        items.append({
+            "row": r,
+            "invoice": str(inv).strip(),
+            "date": ws.cell(row=r, column=col_e).value,
+        })
+    return items
+
+
+# ---------------------------
 # Emailed Invoices (folder of .xlsx)
 # ---------------------------
 
 
 def read_emailed_invoices(folder_path: Path) -> Dict[str, Dict[str, Any]]:
     """
-    Read all .xlsx files in the folder and compute totals from the Consolidated sheet:
-    - Identify the Consolidated sheet by name (case-insensitive). If exact not found, pick the right-most
-      sheet whose name contains 'consolidated'. If still not found, skip the file.
-    - On row 17, locate the header cell whose normalized text equals 'USD Total' (case-insensitive; ignore spaces).
-    - Sum that column from row 18 down to the last non-empty row determined by column D (inclusive).
+    Read all .xlsx files in the folder and determine the emailed amount:
+    - PREFERRED: the 'Summary' tab's USD Total at the Grand Total row
+      (read_summary_tab_grand_total).
+    - FALLBACK (flagged via 'emailed_amount_source'): the previous method —
+      on the Consolidated sheet, locate the 'USD Total' header on row 17 and
+      sum that column from row 18 down to the last non-empty row determined
+      by column D (inclusive).
     - Line count = rows in that range with any content across A:AA.
-    Return mapping: key -> { 'emailed_amount': float, 'emailed_line_count': int, 'file_name': str }
+    - Also collects 'line_items' (Consolidated column A from row 17 down,
+      dates from column E) for the FBL1N secondary check.
+    Return mapping: key -> { 'emailed_amount': float, 'emailed_amount_source': str,
+                             'emailed_line_count': int, 'file_name': str,
+                             'line_items': list }
     """
     results: Dict[str, Dict[str, Any]] = {}
     min_col_idx = column_index_from_string('A')
@@ -174,6 +298,9 @@ def read_emailed_invoices(folder_path: Path) -> Dict[str, Dict[str, Any]]:
         try:
             wb = load_workbook(filename=str(filepath), data_only=True)
 
+            # --- Preferred amount: Summary tab, USD Total @ Grand Total ---
+            summary_tab_total = read_summary_tab_grand_total(wb)
+
             # --- Find the 'Consolidated' sheet robustly ---
             ws = None
             # 1) exact match
@@ -187,14 +314,21 @@ def read_emailed_invoices(folder_path: Path) -> Dict[str, Dict[str, Any]]:
                 if candidates:
                     ws = candidates[-1]
             if ws is None:
-                # If not found, skip to avoid reading wrong tab
+                # No Consolidated tab: the Summary-tab amount can still stand
+                # on its own; otherwise report the error as before.
                 results[key] = {
-                    "emailed_amount": 0.0,
+                    "emailed_amount": round2(summary_tab_total) if summary_tab_total is not None else 0.0,
+                    "emailed_amount_source": SOURCE_SUMMARY_TAB if summary_tab_total is not None else "",
                     "emailed_line_count": 0,
                     "file_name": fname,
-                    "error": "Consolidated sheet not found"
+                    "line_items": [],
                 }
+                if summary_tab_total is None:
+                    results[key]["error"] = "Consolidated sheet not found"
                 continue
+
+            # --- Line items for the FBL1N secondary check (A17 down, dates in E) ---
+            line_items = read_consolidated_line_items(ws)
 
             # --- Find the 'USD Total' header on row 17 and its column ---
             sum_col_idx = None
@@ -216,53 +350,59 @@ def read_emailed_invoices(folder_path: Path) -> Dict[str, Dict[str, Any]]:
                     if v and "usd" in str(v).lower():
                         sum_col_idx = cidx
                         break
-            if sum_col_idx is None:
-                results[key] = {
-                    "emailed_amount": 0.0,
-                    "emailed_line_count": 0,
-                    "file_name": fname,
-                    "error": "USD Total header not found on row 17"
-                }
-                continue
 
             # --- Determine last row by non-empty values in column D ---
             last_row = find_last_nonempty_in_column(ws, col_letter='D', start_row=start_row)
-            if last_row is None or last_row < start_row:
-                results[key] = {
-                    "emailed_amount": 0.0,
-                    "emailed_line_count": 0,
-                    "file_name": fname,
-                    "error": f"No data rows from {start_row} down anchored by column D"
-                }
-                continue
 
-            # --- Sum and count lines ---
-            total = 0.0
+            # --- Sum and count lines (Consolidated fallback amount) ---
+            consolidated_total = None
             line_count = 0
-            for r in range(start_row, last_row + 1):
-                # Count a line if ANY content exists across A:AA
-                row_has_content = any(
-                    ws.cell(row=r, column=c).value not in (None, "")
-                    for c in range(min_col_idx, max_col_idx + 1)
-                )
-                if row_has_content:
-                    line_count += 1
+            if last_row is not None and last_row >= start_row:
+                total = 0.0
+                for r in range(start_row, last_row + 1):
+                    # Count a line if ANY content exists across A:AA
+                    row_has_content = any(
+                        ws.cell(row=r, column=c).value not in (None, "")
+                        for c in range(min_col_idx, max_col_idx + 1)
+                    )
+                    if row_has_content:
+                        line_count += 1
 
-                # Sum the detected 'USD Total' column
-                val = ws.cell(row=r, column=sum_col_idx).value
-                total += coerce_number(val)
+                    # Sum the detected 'USD Total' column
+                    if sum_col_idx is not None:
+                        val = ws.cell(row=r, column=sum_col_idx).value
+                        total += coerce_number(val)
+                if sum_col_idx is not None:
+                    consolidated_total = total
 
-            results[key] = {
-                "emailed_amount": round2(total),
+            # --- Choose the amount: Summary tab preferred, Consolidated fallback ---
+            result = {
                 "emailed_line_count": line_count,
                 "file_name": fname,
+                "line_items": line_items,
             }
+            if summary_tab_total is not None:
+                result["emailed_amount"] = round2(summary_tab_total)
+                result["emailed_amount_source"] = SOURCE_SUMMARY_TAB
+            elif consolidated_total is not None:
+                result["emailed_amount"] = round2(consolidated_total)
+                result["emailed_amount_source"] = SOURCE_CONSOLIDATED_FALLBACK
+            else:
+                result["emailed_amount"] = 0.0
+                result["emailed_amount_source"] = ""
+                if sum_col_idx is None:
+                    result["error"] = "Summary tab Grand Total not found and USD Total header not found on row 17"
+                else:
+                    result["error"] = f"Summary tab Grand Total not found and no data rows from {start_row} down anchored by column D"
+            results[key] = result
 
         except Exception as e:
             results[key] = {
                 "emailed_amount": 0.0,
+                "emailed_amount_source": "",
                 "emailed_line_count": 0,
                 "file_name": fname,
+                "line_items": [],
                 "error": f"Failed to parse: {e}",
             }
 
@@ -405,6 +545,70 @@ def determine_note(emailed_amt: float, summary_amt: Optional[float], hasp_amt: O
     return "Needs Review"
 
 
+# ---------------------------
+# FBL1N line-item check (secondary check)
+# ---------------------------
+
+DATE_TOL_DAYS = 7
+
+
+def build_line_item_check(emailed: Dict[str, Dict[str, Any]], fbl1n_df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """
+    Secondary check: every line-item invoice on each emailed file's
+    Consolidated sheet (column A from row 17 down) is looked up in the FBL1N
+    export by normalized invoice number, and the Consolidated date (column E)
+    is compared against the FBL1N Document Date with a +/- DATE_TOL_DAYS
+    tolerance (match passes if ANY FBL1N document date is within tolerance).
+    FBL1N clearing dates and amounts are included for visibility.
+    """
+    # Local import: shares the exact invoice join key used by the FBL1N
+    # enrichment in categorize_transactions (Excel '.0' stripped, A-Z0-9 only)
+    from categorize_transactions import invoice_match_key
+
+    by_ref: Dict[str, pd.DataFrame] = {}
+    if fbl1n_df is not None and not fbl1n_df.empty:
+        by_ref = {
+            str(k): sub for k, sub in fbl1n_df.groupby("Reference_key")
+            if str(k).strip()
+        }
+
+    rows: List[Dict[str, Any]] = []
+    for key in sorted(emailed.keys()):
+        e = emailed[key]
+        for item in e.get("line_items", []) or []:
+            inv_key = invoice_match_key(item.get("invoice"))
+            sub = by_ref.get(inv_key)
+            found = sub is not None and not sub.empty
+            cons_date = pd.to_datetime(item.get("date"), errors="coerce")
+
+            doc_dates: List[Any] = []
+            clearing_dates: List[Any] = []
+            amounts: List[float] = []
+            date_match = None
+            if found:
+                doc_dates = list(pd.to_datetime(sub["Document Date"], errors="coerce").dropna())
+                clearing_dates = list(pd.to_datetime(sub["Clearing Date"], errors="coerce").dropna())
+                amounts = [float(a) for a in sub["Amount in local currency"].dropna()]
+                if pd.notna(cons_date) and doc_dates:
+                    date_match = any(abs((d - cons_date).days) <= DATE_TOL_DAYS for d in doc_dates)
+
+            rows.append({
+                "Emailed File": e.get("file_name", ""),
+                "Invoice Key (first 10 chars)": key,
+                "Consolidated Row": item.get("row"),
+                "Invoice Number": item.get("invoice"),
+                "Invoice Match Key": inv_key,
+                "Consolidated Date (E)": cons_date.strftime("%m/%d/%y") if pd.notna(cons_date) else "",
+                "Found in FBL1N": found,
+                "FBL1N Document Date(s)": " & ".join(sorted({d.strftime("%m/%d/%y") for d in doc_dates})),
+                f"Date Match (within {DATE_TOL_DAYS} days)": date_match,
+                "FBL1N Clearing Date(s)": " & ".join(sorted({d.strftime("%m/%d/%y") for d in clearing_dates})),
+                "FBL1N Amount(s)": " & ".join(f"{a:,.2f}" for a in amounts),
+            })
+
+    return pd.DataFrame(rows)
+
+
 def build_report(
     emailed: Dict[str, Dict[str, Any]],
     summary: Dict[str, Dict[str, Any]],
@@ -447,6 +651,7 @@ def build_report(
         rows.append({
             "Invoice Key (first 10 chars)": k,
             "Emailed Amount": emailed_amt,
+            "Emailed Amount Source": e.get("emailed_amount_source", ""),
             "Emailed Line Count": e.get("emailed_line_count", None),
             "Emailed File": e.get("file_name", None),
 
@@ -471,11 +676,12 @@ def build_report(
 
 
 
-def write_excel_report(df: pd.DataFrame, out_path: Path) -> None:
+def write_excel_report(df: pd.DataFrame, out_path: Path, line_check_df: Optional[pd.DataFrame] = None) -> None:
     """
     Write Excel with:
       - recon (filtered/all depending on provided list)
       - Exceptions (mismatches or missing)
+      - Line_Item_Check (only when an FBL1N line-item check was built)
     Replace sheets if file exists; otherwise create new file.
     """
     exceptions = df[
@@ -490,11 +696,15 @@ def write_excel_report(df: pd.DataFrame, out_path: Path) -> None:
         with pd.ExcelWriter(out_path, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
             df.to_excel(writer, sheet_name="recon", index=False)
             exceptions.to_excel(writer, sheet_name="Exceptions", index=False)
+            if line_check_df is not None:
+                line_check_df.to_excel(writer, sheet_name="Line_Item_Check", index=False)
     else:
         # Write mode; do NOT pass if_sheet_exists
         with pd.ExcelWriter(out_path, engine="openpyxl", mode="w") as writer:
             df.to_excel(writer, sheet_name="recon", index=False)
             exceptions.to_excel(writer, sheet_name="Exceptions", index=False)
+            if line_check_df is not None:
+                line_check_df.to_excel(writer, sheet_name="Line_Item_Check", index=False)
 
 
 
@@ -508,6 +718,8 @@ def main():
     parser.add_argument("--summary", required=True, help="Path to SUMMARY ACCTS .xlsx")
     parser.add_argument("--hasp", required=True, help="Path to HASP .xlsx")
     parser.add_argument("--out", required=True, help="Output Excel report path")
+    parser.add_argument("--fbl1n", required=False,
+                        help="Optional FBL1N export .xlsx for the line-item secondary check")
     # New: Email list options
     parser.add_argument("--email-list", required=False, help="Workbook path containing the email list (keys)")
     parser.add_argument("--email-sheet", default="recon", help="Sheet name where the list resides (default: recon)")
@@ -556,8 +768,21 @@ def main():
     print("Building report...")
     df = build_report(emailed, summary, hasp, filter_keys=filter_keys)
 
-    print("Writing Excel report (recon + Exceptions)...")
-    write_excel_report(df, out_path)
+    line_check_df = None
+    if args.fbl1n:
+        fbl1n_path = Path(args.fbl1n)
+        if not fbl1n_path.exists():
+            raise FileNotFoundError(f"FBL1N file not found: {fbl1n_path}")
+        print("Reading FBL1N...")
+        # Local import: reuses the existing FBL1N loader (standard SAP headers)
+        from fbl1n_enrichment import load_fbl1n_sheet
+        fbl1n_df = load_fbl1n_sheet(str(fbl1n_path), None)
+        print("Building line-item check vs FBL1N...")
+        line_check_df = build_line_item_check(emailed, fbl1n_df)
+        print(f"Checked {len(line_check_df)} line items.")
+
+    print("Writing Excel report...")
+    write_excel_report(df, out_path, line_check_df)
 
     print(f"Done. Report written to: {out_path}")
 
