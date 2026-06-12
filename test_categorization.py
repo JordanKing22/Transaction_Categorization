@@ -193,6 +193,8 @@ TX_ROWS = [
     # PM1/PM2: part-mismatch flag — different part vs blank input part
     dict(po="A100000043", invoice_no="PM1", part="PM-1", qty=5, price=5.0, total=25.0),
     dict(po="A100000044", invoice_no="PM2", part="", qty=5, price=5.0, total=25.0),
+    # PM3: like PM1 but HASP shows a clearing number with a covering payment
+    dict(po="A100000045", invoice_no="PM3", part="PM-3", qty=5, price=5.0, total=25.0),
 ]
 
 HASP_ROWS = [
@@ -269,6 +271,8 @@ HASP_ROWS = [
     dict(po="A100000043", part="PM-1X", qty=5, price=5.0, amount=25.0),
     # PM2: PO-only match where the input part is blank (missing, not different)
     dict(po="A100000044", part="PM-2X", qty=5, price=5.0, amount=25.0),
+    # PM3: different part but qty/amount tie out AND the payment cleared
+    dict(po="A100000045", part="PM-3X", qty=5, price=5.0, amount=25.0, clearing=5100000405.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -701,6 +705,22 @@ class CategorizationTests(unittest.TestCase):
         r = self.row("PAY1")
         self.assertFalse(bool(r["Multiple References Same GR Date"]))
         self.assertFalse(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+
+    # ----- PO-only matches with qty + amount agreement route to payment -----
+
+    def test_po_only_with_matching_qty_and_amount_is_pending(self):
+        """PO matched and qty/total tie out, material named differently, no
+        clearing number -> Payment Pending, not Honeywell Action."""
+        r = self.row("PM1")
+        self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+    def test_po_only_with_matching_qty_and_amount_and_clearing_is_paid(self):
+        """Same, but HASP shows a clearing number with a covering payment ->
+        Paid, Not Offset."""
+        r = self.row("PM3")
+        self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
 
     # ----- Output comments are populated and dynamic for every category -----
 

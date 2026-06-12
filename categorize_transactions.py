@@ -1476,8 +1476,15 @@ def enrich_with_contract_pricing(
 
 def all_core_fields_line_up(row: pd.Series, match: MatchResult) -> bool:
     """True when qty, price (directly or via contract), and amount all agree
-    for a PO+Part match — the precondition for the payment branches."""
+    between HASP and the input row — the precondition for the payment
+    branches. On a PO-only match the material is named differently, so the
+    unit price is not comparable part-level; genuine qty AND amount
+    agreement on the whole PO stands in for the price check there."""
+    if not match.found:
+        return False
     qty_ok = is_trueish(match.qty_match)
+    if match.match_type == MATCH_PO_ONLY:
+        return qty_ok and is_trueish(match.amount_match)
     amt_ok = is_trueish(match.amount_match) or pd.isna(row.get("Total Invoice")) or pd.isna(match.hasp_invoice_amount)
     if is_trueish(match.price_match):
         price_ok = True
@@ -1485,7 +1492,7 @@ def all_core_fields_line_up(row: pd.Series, match: MatchResult) -> bool:
         invoice_contract = row.get("Invoice Matches Contract Price")
         hasp_contract = row.get("HASP Matches Contract Price")
         price_ok = bool(is_trueish(invoice_contract) and is_trueish(hasp_contract))
-    return bool(match.found and match.match_type == MATCH_PO_PART and qty_ok and price_ok and amt_ok)
+    return bool(match.match_type == MATCH_PO_PART and qty_ok and price_ok and amt_ok)
 
 
 def normalize_like_hasp(contract_prices, hasp_price, tolerance: float = PRICE_TOL):
