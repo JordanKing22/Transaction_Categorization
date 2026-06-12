@@ -220,6 +220,14 @@ for tag, inv_p in [("PLUS02", 10.02), ("11", 11.0), ("12", 12.0), ("15", 15.0), 
         category=ct.CAT_H04_INCORRECT_PRICE,
     ))
 SCENARIOS += [
+    # Invoice below the contract while HASP sits AT the contract: the
+    # transaction price is what disagrees -> incorrect price, not ERS
+    S("PRC_BELOW_CONTRACT",
+      tx=dict(qty=5, price=8.0, total=40.0),
+      hasp=[dict(qty=5, price=10.0, amount=50.0)],
+      contract=10.0,
+      category=ct.CAT_H04_INCORRECT_PRICE,
+      reason_contains=["below the contract price"]),
     S("PRC_ABOVE_HASP_NO_CONTRACT",
       tx=dict(qty=5, price=7.0, total=35.0),
       hasp=[dict(qty=5, price=5.0, amount=25.0)],
@@ -249,10 +257,10 @@ SCENARIOS += [
       contract=12.0,
       category=ct.CAT_H21_ERS_ADJUSTMENT,
       comment_contains=["PRICE UPDATE NEEDED"]),
-    # Invoice price below the contract (vendor underbilled)
-    S("ERS_INVOICE_BELOW_CONTRACT",
+    # Invoice and HASP BOTH below the contract -> HASP underbilled, ERS stays
+    S("ERS_HASP_BELOW_CONTRACT_TOO",
       tx=dict(qty=5, price=8.0, total=40.0),
-      hasp=[dict(qty=5, price=10.0, amount=50.0)],
+      hasp=[dict(qty=5, price=9.0, amount=45.0)],
       contract=10.0,
       category=ct.CAT_H21_ERS_ADJUSTMENT),
     # Effective price short: unit prices agree, amount/qty below contract

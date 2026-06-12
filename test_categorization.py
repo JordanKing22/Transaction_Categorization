@@ -211,6 +211,8 @@ TX_ROWS = [
     # must NOT pull the row into H07/H16
     dict(po="A100000052", invoice_no="POD5", part="POD-5", qty=10, price=5.0, total=50.0),
     dict(po="A100000053", invoice_no="IRQ2", part="IRQ-2", qty=5, price=5.0, total=25.0),
+    # ERS6: invoice AND HASP both below contract -> still an ERS adjustment
+    dict(po="A100000054", invoice_no="ERS6", part="ERS-6", qty=5, price=8.0, total=40.0),
 ]
 
 # Receipt date strictly before INVOICE_DATE for the delivered-before-invoiced rows
@@ -320,6 +322,8 @@ HASP_ROWS = [
     # POD5/IRQ2: HASP fully matched orders (qty, price, amount all agree)
     dict(po="A100000052", part="POD-5", qty=10, price=5.0, amount=50.0),
     dict(po="A100000053", part="IRQ-2", qty=5, price=5.0, amount=25.0),
+    # ERS6: HASP billed at 9.00, below the 10.00 contract
+    dict(po="A100000054", part="ERS-6", qty=5, price=9.0, amount=45.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -328,7 +332,8 @@ CONTRACT_ROWS = [
     ("ERS-1", "CT-ERS1", 12.0),    # contract above HASP price -> H21
     ("OVR-1", "CT-OVR1", 8.0),     # HASP price above contract -> H11 additional
     ("PRC-1", "CT-PRC1", 10.0),    # invoice above contract -> H04
-    ("ERS-2", "CT-ERS2", 10.0),    # invoice below contract -> H21 (legacy)
+    ("ERS-2", "CT-ERS2", 10.0),    # invoice below contract, HASP at contract -> H04
+    ("ERS-6", "CT-ERS6", 10.0),    # invoice AND HASP below contract -> still H21
     ("TOL-1", "CT-TOL1", 10.005),  # within PRICE_TOL of HASP/invoice -> no pricing category
     ("ERS-3", "CT-ERS3", 12.0),    # like ERS-1 but with no me2n net price to verify
     ("ERS-4", "CT-ERS4", 12.0),    # net == contract AND HASP billing consistent -> not ERS
@@ -342,6 +347,7 @@ ME2N_ROWS = [
     # matters; ERS-1's net price matches its contract (12.0), ERS-2's doesn't
     dict(po="A100000001", material="ERS-1", ordered=5, tbd=0, tbi=0, net_price=12.0),
     dict(po="A100000004", material="ERS-2", ordered=5, tbd=0, tbi=0, net_price=9.0),
+    dict(po="A100000054", material="ERS-6", ordered=5, tbd=0, tbi=0, net_price=9.0),
     dict(po="A100000007", material="POD-1", ordered=10, tbd=6),
     dict(po="A100000008", material="POD-2", ordered=10, tbd=6),
     dict(po="A200000009", material="POD-3", ordered=10, tbd=6),
@@ -405,11 +411,18 @@ class CategorizationTests(unittest.TestCase):
         self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
         self.assertIn("higher than HASP unit price", r["Reason"])
 
-    def test_ers_when_invoice_price_below_contract(self):
-        """Invoice 8.00 below contract 10.00 (HASP 10.00) -> ERS via legacy path."""
+    def test_incorrect_price_when_invoice_below_contract(self):
+        """Invoice 8.00 below contract 10.00 while HASP sits AT the contract
+        (10.00): the transaction price is what disagrees -> H04, not ERS."""
         r = self.row("ERS2")
-        self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
+        self.assertEqual(r["Category"], ct.CAT_H04_INCORRECT_PRICE)
         self.assertIn("below the contract price", r["Reason"])
+
+    def test_still_ers_when_hasp_also_below_contract(self):
+        """Invoice 8.00 and HASP 9.00 both below contract 10.00 -> HASP is
+        underbilled too, so this stays an ERS adjustment."""
+        r = self.row("ERS6")
+        self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
 
     def test_ers_ready_when_me2n_net_price_matches_contract(self):
         """ME2N net price 12.00 equals contract 12.00 -> PO already priced
@@ -422,7 +435,7 @@ class CategorizationTests(unittest.TestCase):
     def test_ers_buyer_update_when_me2n_net_price_differs(self):
         """ME2N net price 9.00 differs from contract 10.00 -> buyer must
         update the PO price before the ERS adjustment."""
-        r = self.row("ERS2")
+        r = self.row("ERS6")
         self.assertIn("PRICE UPDATE NEEDED", r["Output Comment"])
         self.assertIn("buyer needs to update the PO price", r["Output Comment"])
         self.assertIn("$9.00", r["Output Comment"])

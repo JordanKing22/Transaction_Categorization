@@ -93,8 +93,9 @@ CAT_H18_SUMMARY_PO = "H18 - Summary PO Needs to Move to Summary Accts"
 #      also used when the contract price is text like NOVATED/RFQ and the
 #      invoice price does not agree with HASP
 CAT_H20_HONEYWELL_ACTION = "H20 - Honeywell Action Required"
-# H21: contract price above HASP price, or invoice price below contract
-#      (vendor underbilled; comment says whether the PO price is ready).
+# H21: contract price above HASP price — vendor underbilled HASP-side
+#      (comment says whether the PO price is ready). An invoice price below
+#      the contract while HASP is AT the contract is H04, not ERS.
 #      NOT applied when the PO net price matches the contract AND HASP
 #      billing is consistent with the contract (scale/format artifact).
 CAT_H21_ERS_ADJUSTMENT = "H21 - ERS Adjustment"
@@ -1925,15 +1926,24 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
             if match.match_type == MATCH_PO_ONLY and hasp_distinct_parts != 1:
                 effective_contract_price = np.nan
 
-            # H21 — invoice price below contract: vendor underbilled,
-            # ERS adjustment needed (unless the PO/HASP are already
-            # consistent with the contract — artifact, not ERS).
+            # Invoice price below contract: when HASP is ALSO below the
+            # contract the vendor underbilled -> ERS adjustment (this catches
+            # contracts that only exceed HASP after SAP price-unit
+            # normalization; raw contract > HASP returns H21 above). When
+            # HASP sits at/above the contract, only the transaction price
+            # disagrees with the contract -> incorrect price on the invoice.
             if num_gt(effective_contract_price, inv_price, PRICE_TOL):
                 if ers_is_artifact:
                     return route_paid_or_pending(ers_artifact_reason, total, match)
+                if num_gt(effective_contract_price, hasp_price, PRICE_TOL):
+                    return (
+                        CAT_H21_ERS_ADJUSTMENT,
+                        "Invoice unit price is below the contract price; ERS adjustment needed (vendor underbilled vs contract)."
+                    )
                 return (
-                    CAT_H21_ERS_ADJUSTMENT,
-                    "Invoice unit price is below the contract price; ERS adjustment needed (vendor underbilled vs contract)."
+                    CAT_H04_INCORRECT_PRICE,
+                    "Invoice unit price is below the contract price while HASP is at the contract; "
+                    "pricing incorrect on the transaction side."
                 )
             # H04 — invoice price above contract: vendor overbilled,
             # pricing is incorrect on the vendor side.

@@ -111,6 +111,7 @@ Run with:
 | `PRC_ABOVE_CONTRACT_15` | qty 5 @ 15.0 = 75.0 | qty 5 @ 10.0 amt 50.0 | — | 10.0 | **H04 - Incorrect Price** |
 | `PRC_ABOVE_CONTRACT_20` | qty 5 @ 20.0 = 100.0 | qty 5 @ 10.0 amt 50.0 | — | 10.0 | **H04 - Incorrect Price** |
 | `PRC_ABOVE_CONTRACT_10HALF` | qty 5 @ 10.5 = 52.5 | qty 5 @ 10.0 amt 50.0 | — | 10.0 | **H04 - Incorrect Price** |
+| `PRC_BELOW_CONTRACT` | qty 5 @ 8.0 = 40.0 | qty 5 @ 10.0 amt 50.0 | — | 10.0 | **H04 - Incorrect Price**; reason has `below the contract price` |
 | `PRC_ABOVE_HASP_NO_CONTRACT` | qty 5 @ 7.0 = 35.0 | qty 5 @ 5.0 amt 25.0 | — | — | **H04 - Incorrect Price** |
 | `PRC_ABOVE_HASP_SMALL_DELTA` | qty 5 @ 5.02 = 25.1 | qty 5 @ 5.0 amt 25.0 | — | — | **H04 - Incorrect Price** |
 
@@ -120,7 +121,7 @@ Run with:
 |---|---|---|---|---|---|
 | `ERS_CONTRACT_ABOVE_HASP` | qty 5 @ 10.0 = 50.0 | qty 5 @ 10.0 amt 50.0 | — | 12.0 | **H21 - ERS Adjustment**; comment has `ME2N net price unavailable` |
 | `ERS_PO_PRICE_UPDATE_NEEDED` | qty 5 @ 10.0 = 50.0 | qty 5 @ 10.0 amt 50.0 | ordered 5, TBD 0, net 11.0 | 12.0 | **H21 - ERS Adjustment**; comment has `PRICE UPDATE NEEDED` |
-| `ERS_INVOICE_BELOW_CONTRACT` | qty 5 @ 8.0 = 40.0 | qty 5 @ 10.0 amt 50.0 | — | 10.0 | **H21 - ERS Adjustment** |
+| `ERS_HASP_BELOW_CONTRACT_TOO` | qty 5 @ 8.0 = 40.0 | qty 5 @ 9.0 amt 45.0 | — | 10.0 | **H21 - ERS Adjustment** |
 | `ERS_EFFECTIVE_PRICE_SHORT` | qty 5 @ 12.0 = 60.0 | qty 5 @ 12.0 amt 30.0 | — | 12.0 | **H21 - ERS Adjustment** |
 | `ERS_CONTRACT_ABOVE_TINY_DELTA` | qty 5 @ 10.0 = 50.0 | qty 5 @ 10.0 amt 50.0 | — | 10.02 | **H21 - ERS Adjustment** |
 | `ERS_CONTRACT_ABOVE_HASP_BIG` | qty 10 @ 4.0 = 40.0 | qty 10 @ 4.0 amt 40.0 | — | 9.0 | **H21 - ERS Adjustment** |
