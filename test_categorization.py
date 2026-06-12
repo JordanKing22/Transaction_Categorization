@@ -207,6 +207,10 @@ TX_ROWS = [
     dict(po="A100000049", invoice_no="DBI1", part="DBI-1", qty=5, price=5.0, total=25.0),
     dict(po="A100000050", invoice_no="DBI2", part="DBI-2", qty=9, price=5.0, total=45.0),
     dict(po="A100000051", invoice_no="DBI3", part="DBI-3", qty=5, price=5.0, total=25.0),
+    # POD5/IRQ2: HASP fully matches, so open SAP follow-up state (TBD/TBI)
+    # must NOT pull the row into H07/H16
+    dict(po="A100000052", invoice_no="POD5", part="POD-5", qty=10, price=5.0, total=50.0),
+    dict(po="A100000053", invoice_no="IRQ2", part="IRQ-2", qty=5, price=5.0, total=25.0),
 ]
 
 # Receipt date strictly before INVOICE_DATE for the delivered-before-invoiced rows
@@ -219,11 +223,11 @@ HASP_ROWS = [
     dict(po="A100000004", part="ERS-2", qty=5, price=10.0, amount=50.0),
     dict(po="A100000006", part="TOL-1", qty=5, price=10.0, amount=50.0),
     dict(po="A100000007", part="POD-1", qty=4, price=5.0, amount=20.0),   # partial: 4 of 10 received
-    dict(po="A100000008", part="POD-2", qty=10, price=5.0, amount=50.0),  # fully received
+    dict(po="A100000008", part="POD-2", qty=10, price=5.0, amount=45.0),  # received but amount short -> SAP arbitrates
     dict(po="A100000010", part="POD-4", qty=4, price=5.0, amount=20.0),   # invoice covers the partial only
     dict(po="A100000011", part="CRD-1", qty=5, price=5.0, amount=25.0),
     dict(po="A100000012", part="CRD-2", qty=5, price=5.0, amount=25.0),
-    dict(po="A100000013", part="IRQ-1", qty=5, price=5.0, amount=25.0),
+    dict(po="A100000013", part="IRQ-1", qty=5, price=5.0, amount=20.0),  # amount short -> SAP arbitrates
     dict(po="A100000016", part="ACT-1", qty=5, price=5.0, amount=25.0),   # price differs from invoice (7.0)
     dict(po="A100000017", part="PAY-1", qty=5, price=5.0, amount=25.0, clearing=5100000099.0),
     dict(po="A100000018", part="ERS-3", qty=5, price=10.0, amount=50.0),
@@ -313,6 +317,9 @@ HASP_ROWS = [
     # DBI3: like DBI1 but cleared -> PAID
     dict(po="A100000051", part="DBI-3", qty=5, price=5.0, amount=25.0, ref=8881, receipt="2025-05-20", clearing=5100000407.0),
     dict(po="A100000051", part="DBI-3", qty=3, price=5.0, amount=15.0, ref=8882, clearing=5100000407.0),
+    # POD5/IRQ2: HASP fully matched orders (qty, price, amount all agree)
+    dict(po="A100000052", part="POD-5", qty=10, price=5.0, amount=50.0),
+    dict(po="A100000053", part="IRQ-2", qty=5, price=5.0, amount=25.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -348,6 +355,9 @@ ME2N_ROWS = [
     # the invoice qty so the SAP follow-up block is entered)
     dict(po="A100000048", material="CRD-3", ordered=5, tbd=0, tbi=0, deletion="L"),
     dict(po="A100000048", material="CRD-3", ordered=5, tbd=0, tbi=0),
+    # POD5/IRQ2: open SAP follow-up state on HASP-clean rows (must not win)
+    dict(po="A100000052", material="POD-5", ordered=10, tbd=6),
+    dict(po="A100000053", material="IRQ-2", ordered=5, tbd=0, tbi=4),
     # Invoice requested: GR complete, still to be invoiced
     dict(po="A100000013", material="IRQ-1", ordered=5, tbd=0, tbi=4),
     # Summary/blanket PO: >2 lines, all without material
@@ -456,9 +466,18 @@ class CategorizationTests(unittest.TestCase):
         self.assertNotEqual(r["Category"], ct.CAT_H07_POD_REQUESTED)
 
     def test_pod_requested_when_qty_agrees_and_delivery_open(self):
-        """Invoice qty 10 = HASP qty 10 = SAP ordered 10 with TBD=6 -> H07."""
+        """Invoice qty 10 = HASP qty 10 = SAP ordered 10 with TBD=6, but the
+        HASP amount is short -> HASP is not fully okay, so SAP arbitrates: H07."""
         r = self.row("POD2")
         self.assertEqual(r["Category"], ct.CAT_H07_POD_REQUESTED)
+
+    def test_no_pod_when_hasp_fully_matches(self):
+        """SAP still shows open delivery (TBD=6) but HASP fully matches
+        (qty, price, amount): me2n must not be consulted -> Payment Pending,
+        not H07."""
+        r = self.row("POD5")
+        self.assertNotEqual(r["Category"], ct.CAT_H07_POD_REQUESTED)
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
 
     def test_pod_requested_when_po_missing_from_hasp(self):
         """PO absent from HASP but in SAP with ordered = invoice qty and
@@ -505,10 +524,19 @@ class CategorizationTests(unittest.TestCase):
         self.assertFalse(bool(self.row("CRD1")["SAP Non-Deleted Material Line Exists"]))
 
     def test_invoice_requested_when_gr_complete_and_tbi_open(self):
-        """GR complete (TBD=0) with 4 still to be invoiced -> H16."""
+        """GR complete (TBD=0) with 4 still to be invoiced and a short HASP
+        amount (HASP not fully okay) -> H16."""
         r = self.row("IRQ1")
         self.assertEqual(r["Category"], ct.CAT_H16_INVOICE_REQUESTED)
         self.assertIn("4 still to be invoiced", r["Output Comment"])
+
+    def test_no_invoice_requested_when_hasp_fully_matches(self):
+        """SAP still expects an invoice (TBI=4) but HASP fully matches
+        (qty, price, amount): me2n must not be consulted -> Payment Pending,
+        not H16."""
+        r = self.row("IRQ2")
+        self.assertNotEqual(r["Category"], ct.CAT_H16_INVOICE_REQUESTED)
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
 
     def test_summary_po_with_blank_materials(self):
         """me2n shows 3 lines with no material -> H18 summary/blanket PO."""

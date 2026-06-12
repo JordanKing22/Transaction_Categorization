@@ -1809,11 +1809,18 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     # Only entered when the SAP ordered qty (PO+Material lines with
     # Document Date >= Invoice Date) equals the invoice qty, i.e. the
     # billing itself is consistent and only SAP follow-up is open.
+    # H07/H16 are skipped when HASP already fully matches (qty, price,
+    # amount): HASP proving receipt and consistent billing outranks open
+    # me2n follow-up state — those rows route to the payment branches.
     # ------------------------
+    hasp_ok = all_core_fields_line_up(row, match)
     if sap_line_match_found and num_equal(sap_ord_qty_match, row.get("Qty"), QTY_TOL):
         # H07 — delivery still open (TBD != 0): goods not fully received,
         # so proof of delivery is what is missing.
-        if (not pd.isna(sap_tbd_qty_match)) and (abs(float(sap_tbd_qty_match)) > QTY_TOL):
+        if (
+            not hasp_ok
+            and (not pd.isna(sap_tbd_qty_match)) and (abs(float(sap_tbd_qty_match)) > QTY_TOL)
+        ):
             return (
                 CAT_H07_POD_REQUESTED,
                 "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty and open delivery (TBD) exists."
@@ -1823,7 +1830,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         # invoice (TBI != 0): the vendor invoice has not landed in SAP yet.
         tbd_is_zero = pd.isna(sap_tbd_qty_match) or (abs(float(sap_tbd_qty_match)) <= QTY_TOL)
         tbi_not_zero = (not pd.isna(sap_tbi_qty_match)) and (abs(float(sap_tbi_qty_match)) > QTY_TOL)
-        if tbd_is_zero and tbi_not_zero:
+        if not hasp_ok and tbd_is_zero and tbi_not_zero:
             return (
                 CAT_H16_INVOICE_REQUESTED,
                 "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty, GR complete (TBD=0), and 'Still to be invoiced' exists."
