@@ -74,12 +74,14 @@ CAT_H05_INCORRECT_QTY = "H05 - Incorrect Quantity"
 CAT_H06_PO_ISSUE = "H06 - PO Issue"
 # H07: SAP ordered qty equals invoice qty but delivery is still open (TBD != 0)
 CAT_H07_POD_REQUESTED = "H07 - POD Requested"
-# H11 (Review): negative invoice total or AR balance (credit memo suspected)
+# H11 (Review): negative invoice total or AR balance (credit memo suspected),
+#      or a negative HASP amount on the matched lines (vendor return/credit)
 CAT_H11_OVERPAYMENT = "H11 – Overpayment Requires Review"
 # H11 (Additional): HASP unit price exceeds the contract price (or the
 #      invoice price when no contract is on file)
 CAT_H11_OVERPAYMENT_ADDL = "H11 – Overpayment Requires Additional Review"
-# H12: everything lines up AND HASP shows a clearing number (paid, not offset)
+# H12: everything lines up AND HASP shows a clearing number backed by a real
+#      positive paid amount covering the invoice total (paid, not offset)
 CAT_H12_PAID_NOT_OFFSET = "H12 – Paid, Not Offset"
 # H13: everything lines up but no clearing number yet (awaiting payment)
 CAT_H13_PAYMENT_PENDING = "H13 - Payment Pending"
@@ -1590,6 +1592,47 @@ def hasp_underbilled_per_contract(qty, hasp_price, hasp_invoice_amount, contract
     return price_short or amount_short
 
 
+def hasp_payment_status(total, hasp_amount) -> str:
+    """Classify the HASP amount behind a clearing number against what the
+    invoice should have been paid:
+      'return' — negative amount: goods/credit flowed back, not a payment
+      'zero'   — missing or ~zero amount: nothing was actually paid
+      'short'  — positive but does not cover the invoice total
+      'paid'   — positive and covers (or matches) the invoice total
+    """
+    amt = to_num(hasp_amount)
+    if not pd.isna(amt) and float(amt) < -AMOUNT_TOL:
+        return "return"
+    if pd.isna(amt) or abs(float(amt)) <= AMOUNT_TOL:
+        return "zero"
+    t = to_num(total)
+    if (not pd.isna(t)) and (float(t) - float(amt)) > AMOUNT_TOL:
+        return "short"
+    return "paid"
+
+
+def paid_category_for_clearing(total, hasp_amount) -> Tuple[str, str]:
+    """Category + reason suffix for a matched row whose HASP lines carry a
+    clearing number. A clearing number alone is not proof of payment: H12
+    (paid) requires a real positive HASP amount covering the invoice total;
+    negative amounts are returns, zero/short payments need review."""
+    status = hasp_payment_status(total, hasp_amount)
+    if status == "paid":
+        return CAT_H12_PAID_NOT_OFFSET, " HASP shows clearing/payment details, but BDSI did not offset."
+    if status == "return":
+        return CAT_H11_OVERPAYMENT, (
+            " HASP shows a negative amount — a return/credit, not a payment — despite the clearing number."
+        )
+    if status == "short":
+        return CAT_H20_HONEYWELL_ACTION, (
+            f" HASP shows a clearing number but the paid amount ({format_currency(to_num(hasp_amount))}) "
+            "does not cover the invoice total; not confirmed paid."
+        )
+    return CAT_H20_HONEYWELL_ACTION, (
+        " HASP shows a clearing number but no positive paid amount; not confirmed paid."
+    )
+
+
 def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     """Walk the categorization decision tree and return (category, reason).
 
@@ -1608,6 +1651,10 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         agreement -> proceed as if priced correctly.
       - Without a contract, price mismatches use HASP as the benchmark
         (invoice above HASP -> H04; HASP above invoice -> H11 additional).
+      - A clearing number alone never proves payment: H12 also requires a
+        positive HASP amount covering the invoice total. Negative HASP
+        amounts are returns/credits (-> H11 review); zero/short paid
+        amounts go to H20 review instead of PAID.
     """
     total = row["Total Invoice"]
     ar_bal = row["AR Balance"]
@@ -1652,6 +1699,19 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         return CAT_H18_SUMMARY_PO, "me2n shows multiple lines (>2) with no material; true blanket/summary PO."
 
     # ------------------------
+    # H11 (Review) — negative HASP amount on the matched lines.
+    # Money flowed back to the vendor: a return/credit, not a payment, so
+    # the row must never be labeled PAID even when a clearing number exists.
+    # ------------------------
+    if match.found:
+        hasp_amt_num = to_num(match.hasp_invoice_amount)
+        if (not pd.isna(hasp_amt_num)) and float(hasp_amt_num) < -AMOUNT_TOL:
+            return CAT_H11_OVERPAYMENT, (
+                "HASP shows a negative amount for the matched lines — a return/credit, not a payment"
+                + (" — despite the clearing number." if has_clearing else ".")
+            )
+
+    # ------------------------
     # H05 — quantity mismatch.
     # Checked BEFORE the POD branch on purpose: a partial delivery shows up
     # as HASP qty != invoice qty and must be flagged as an incorrect
@@ -1679,7 +1739,8 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
                 "aggregated into the PO; no single receipt date exceeds the invoice qty."
             )
             if has_clearing:
-                return CAT_H12_PAID_NOT_OFFSET, reason + " HASP shows clearing/payment details, but BDSI did not offset."
+                cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
+                return cat, reason + suffix
             return CAT_H13_PAYMENT_PENDING, reason + " No clearing number pulled from HASP."
         # Underdelivery, same-date over-receipt, or missing data
         return CAT_H05_INCORRECT_QTY, "Qty does not line up between BDSI data and HASP/SAP."
@@ -1757,7 +1818,8 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
             if (float(contract_by_date) - float(hasp_price)) > PRICE_TOL:
                 if ers_is_artifact:
                     if has_clearing:
-                        return CAT_H12_PAID_NOT_OFFSET, ers_artifact_reason + " HASP shows clearing/payment details, but BDSI did not offset."
+                        cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
+                        return cat, ers_artifact_reason + suffix
                     return CAT_H13_PAYMENT_PENDING, ers_artifact_reason + " No clearing number pulled from HASP."
                 return (
                     CAT_H21_ERS_ADJUSTMENT,
@@ -1795,7 +1857,8 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
                 if (float(effective_contract_price) - float(inv_price)) > PRICE_TOL:
                     if ers_is_artifact:
                         if has_clearing:
-                            return CAT_H12_PAID_NOT_OFFSET, ers_artifact_reason + " HASP shows clearing/payment details, but BDSI did not offset."
+                            cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
+                            return cat, ers_artifact_reason + suffix
                         return CAT_H13_PAYMENT_PENDING, ers_artifact_reason + " No clearing number pulled from HASP."
                     return (
                         CAT_H21_ERS_ADJUSTMENT,
@@ -1845,9 +1908,15 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         if all_core_fields_line_up(row, match):
             if has_clearing:
                 # H12 — paid per HASP, but BDSI never offset the payment.
-                return CAT_H12_PAID_NOT_OFFSET, (
-                    "All information lines up and HASP shows clearing/payment details, but BDSI did not offset."
-                )
+                # Only when HASP shows a real positive payment covering the
+                # invoice total; a clearing number over a missing/zero/short
+                # amount is not proof of payment.
+                cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
+                if cat == CAT_H12_PAID_NOT_OFFSET:
+                    return cat, (
+                        "All information lines up and HASP shows clearing/payment details, but BDSI did not offset."
+                    )
+                return cat, suffix.strip()
             else:
                 # H13 — clean invoice simply awaiting payment.
                 return CAT_H13_PAYMENT_PENDING, (
@@ -1857,8 +1926,15 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     # ------------------------
     # H20 — final catch-all: no rule above applied confidently, so the row
     # needs manual review (the comment summarizes invoice vs HASP values).
+    # When a clearing number exists but the paid amount is zero/short, say
+    # so explicitly — these rows must not be mistaken for paid.
     # ------------------------
-    return CAT_H20_HONEYWELL_ACTION, f"Could not assign confidently with current rules. {match.details}"
+    base_reason = f"Could not assign confidently with current rules. {match.details}"
+    if match.found and has_clearing:
+        cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
+        if cat != CAT_H12_PAID_NOT_OFFSET:
+            return cat, base_reason + suffix
+    return CAT_H20_HONEYWELL_ACTION, base_reason
 
 # =============================================================================
 # OUTPUT COMMENT BUILDERS
@@ -1959,6 +2035,19 @@ def build_output_comment(category: str, row: pd.Series, reason: str = "") -> str
             f"still to be delivered in SAP; awaiting proof of delivery."
         )
     if category == CAT_H11_OVERPAYMENT:
+        total_num = to_num(row.get("Total Invoice"))
+        ar_num = to_num(row.get("AR Balance"))
+        hasp_amt = to_num(row.get("HASP Invoice Amount"))
+        bdsi_negative = (
+            ((not pd.isna(total_num)) and float(total_num) < 0)
+            or ((not pd.isna(ar_num)) and float(ar_num) < 0)
+        )
+        # Negative on the HASP side (BDSI amounts fine): a vendor return.
+        if (not bdsi_negative) and (not pd.isna(hasp_amt)) and float(hasp_amt) < 0:
+            return (
+                f"{TODAY_MMDD}: RETURN. PO {po} HASP amount {format_currency(hasp_amt)} is negative — "
+                f"a return/credit, not a payment; do not treat as paid."
+            )
         total = currency_or_unknown(row.get("Total Invoice"))
         ar = currency_or_unknown(row.get("AR Balance"))
         return (

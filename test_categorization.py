@@ -171,6 +171,11 @@ TX_ROWS = [
     dict(po="A100000029", invoice_no="REF3", part="REF-3", qty=10, price=5.0, total=50.0),
     dict(po="A100000030", invoice_no="REF4", part="REF-4", qty=10, price=5.0, total=50.0),
     dict(po="A100000031", invoice_no="REF5", part="REF-5", qty=9, price=5.0, total=45.0),
+    # Clearing number must not mean PAID on its own
+    dict(po="A100000032", invoice_no="PAY2", part="PAY-2", qty=5, price=5.0, total=25.0),
+    dict(po="A100000033", invoice_no="RET1", part="RET-1", qty=5, price=5.0, total=25.0),
+    dict(po="A100000034", invoice_no="RET2", part="RET-2", qty=5, price=5.0, total=25.0),
+    dict(po="A100000035", invoice_no="QTY4", part="QTY-4", qty=10, price=5.0, total=50.0),
 ]
 
 HASP_ROWS = [
@@ -219,6 +224,15 @@ HASP_ROWS = [
     dict(po="A100000031", part="REF-5", qty=3, price=5.0, amount=15.0, ref=8821),
     dict(po="A100000031", part="REF-5", qty=3, price=5.0, amount=15.0, ref=8822),
     dict(po="A100000031", part="REF-5", qty=3, price=5.0, amount=15.0, ref=8823),
+    # PAY2: clearing number but NO paid amount -> must not be labeled PAID
+    dict(po="A100000032", part="PAY-2", qty=5, price=5.0, amount=None, clearing=5100000401.0),
+    # RET1/RET2: negative HASP amount = return, with and without clearing
+    dict(po="A100000033", part="RET-1", qty=5, price=5.0, amount=-25.0, clearing=5100000402.0),
+    dict(po="A100000034", part="RET-2", qty=5, price=5.0, amount=-25.0),
+    # QTY4: later-shipment over-receipt with clearing, but the paid amount
+    # (20+20=40) falls short of the invoice total (50) -> not PAID
+    dict(po="A100000035", part="QTY-4", qty=6, price=5.0, amount=20.0, receipt="2025-06-05", clearing=5100000403.0),
+    dict(po="A100000035", part="QTY-4", qty=6, price=5.0, amount=20.0, receipt="2025-06-20"),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -532,6 +546,42 @@ class CategorizationTests(unittest.TestCase):
         self.assertIn("$15.00 & $15.00 & $15.00", comment)
         self.assertIn("via reference 8821 & 8822 & 8823", comment)
 
+    # ----- Clearing number alone must not mean PAID -----
+
+    def test_clearing_without_paid_amount_is_not_paid(self):
+        """Clearing number present but the HASP amount is blank: nothing was
+        actually paid -> review, never H12 (previously rendered 'paid $0.00')."""
+        r = self.row("PAY2")
+        self.assertNotEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertIn("not confirmed paid", r["Reason"])
+        self.assertNotIn("PAID.", r["Output Comment"])
+
+    def test_negative_hasp_amount_with_clearing_is_a_return(self):
+        """Negative HASP amount means a return/credit -> H11 review, not
+        PAID, even though a clearing number is present."""
+        r = self.row("RET1")
+        self.assertEqual(r["Category"], ct.CAT_H11_OVERPAYMENT)
+        self.assertIn("return/credit", r["Reason"])
+        self.assertIn("RETURN", r["Output Comment"])
+        self.assertIn("$-25.00", r["Output Comment"])
+        self.assertNotIn("PAID.", r["Output Comment"])
+
+    def test_negative_hasp_amount_without_clearing_is_a_return(self):
+        """Negative HASP amount flags the return even with no clearing number."""
+        r = self.row("RET2")
+        self.assertEqual(r["Category"], ct.CAT_H11_OVERPAYMENT)
+        self.assertIn("return/credit", r["Reason"])
+        self.assertIn("RETURN", r["Output Comment"])
+
+    def test_paid_amount_short_of_invoice_total_is_not_paid(self):
+        """Later-shipment over-receipt with a clearing number, but HASP paid
+        only $40.00 of the $50.00 invoice -> review, not H12."""
+        r = self.row("QTY4")
+        self.assertNotEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertIn("does not cover the invoice total", r["Reason"])
+
     # ----- Output comments are populated and dynamic for every category -----
 
     def test_every_row_has_an_output_comment(self):
@@ -574,6 +624,27 @@ class PaymentsByReferenceTests(unittest.TestCase):
         refs, amounts = ct.payments_by_reference(["A", "B"], [float("nan"), 20])
         self.assertEqual(refs, "A & B")
         self.assertEqual(amounts, "0.0 & 20.0")
+
+
+class HaspPaymentStatusTests(unittest.TestCase):
+    """Unit tests for classifying the HASP amount behind a clearing number."""
+
+    def test_negative_amount_is_a_return(self):
+        self.assertEqual(ct.hasp_payment_status(25.0, -25.0), "return")
+
+    def test_missing_or_zero_amount_is_zero(self):
+        self.assertEqual(ct.hasp_payment_status(25.0, None), "zero")
+        self.assertEqual(ct.hasp_payment_status(25.0, 0.0), "zero")
+
+    def test_positive_but_short_of_total(self):
+        self.assertEqual(ct.hasp_payment_status(50.0, 40.0), "short")
+
+    def test_matching_or_covering_amount_is_paid(self):
+        self.assertEqual(ct.hasp_payment_status(50.0, 50.0), "paid")
+        self.assertEqual(ct.hasp_payment_status(50.0, 60.0), "paid")
+
+    def test_unknown_total_with_positive_amount_is_paid(self):
+        self.assertEqual(ct.hasp_payment_status(None, 25.0), "paid")
 
 
 if __name__ == "__main__":
