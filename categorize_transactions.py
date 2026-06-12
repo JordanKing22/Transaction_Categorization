@@ -596,7 +596,10 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
       separators stripped — used for SAP lookups), Part_norm,
       Part_raw_text, UOM_norm, InvoiceNo_norm, InvoiceKey_norm
       (invoice_match_key — used for FBL1N lookups),
-      PO Normalization Changed (bool).
+      PO Normalization Changed (bool),
+      Duplicate PO Rows / Duplicate PO Combined Qty / Duplicate PO
+      Combined Total (per-(PO_norm, Part_norm) sibling-row aggregates —
+      detect orders split across multiple BDSI rows).
     """
     if tx_sheet is None:
         # Skip the other known data sheets that may live in the same workbook.
@@ -638,6 +641,21 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
     out["InvoiceKey_norm"] = out["Invoice No"].map(invoice_match_key)
 
     out["PO Normalization Changed"] = out["PO Raw Text"] != out["PO_norm"]
+
+    # Sibling-row aggregates per (PO_norm, Part_norm): the same order is
+    # sometimes split across multiple BDSI rows that together tie to one
+    # HASP order. skipna=False so a NaN qty/total poisons the group sum and
+    # the split-order exception in categorize_row never fires on partial
+    # data (num_equal treats NaN as not-equal).
+    grp = out.groupby(["PO_norm", "Part_norm"], sort=False)
+    out["Duplicate PO Rows"] = grp["Qty"].transform("size")
+    out["Duplicate PO Combined Qty"] = grp["Qty"].transform(lambda s: s.sum(skipna=False))
+    out["Duplicate PO Combined Total"] = grp["Total Invoice"].transform(lambda s: s.sum(skipna=False))
+    # Blank keys would cluster unrelated rows into one bogus group.
+    blank = (out["PO_norm"] == "") | (out["Part_norm"] == "")
+    out.loc[blank, "Duplicate PO Rows"] = 1
+    out.loc[blank, "Duplicate PO Combined Qty"] = out.loc[blank, "Qty"]
+    out.loc[blank, "Duplicate PO Combined Total"] = out.loc[blank, "Total Invoice"]
     return out, raw, tx_sheet
 
 
@@ -1645,6 +1663,12 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     Notable refinements:
       - Qty mismatch where HASP exceeds the invoice only via later receipt
         dates routes to paid/pending (aggregation artifact), not H05.
+      - Qty mismatch where sibling BDSI rows on the same PO/part jointly
+        match the HASP qty and total (order split across invoices) routes
+        to paid/pending, not H05.
+      - ERS also fires when the HASP unit price agrees with the contract
+        but the HASP invoiced amount divided by qty falls below it
+        (effective-price underbilling).
       - ERS is suppressed (-> paid/pending) when the PO net price matches
         the contract AND HASP billing is consistent with the contract.
       - Text contract prices (NOVATED/RFQ): price disagreement -> H20 review;
@@ -1720,11 +1744,39 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     # date exceeds the invoice qty, the excess is a later shipment that got
     # aggregated into the same PO/part — treat the invoice as received and
     # route to the payment branches instead.
+    # EXCEPTION: when sibling BDSI rows on the same PO/part jointly account
+    # for the HASP qty and total (order split across invoices), route to the
+    # payment branches instead.
     # ------------------------
     if match.found and match.qty_match is False:
         inv_qty = to_num(row.get("Qty"))
         hasp_qty = to_num(match.hasp_qty_total)
         max_same_date_qty = to_num(match.hasp_max_same_date_qty)
+        # EXCEPTION (split order): the same order is sometimes split across
+        # multiple BDSI rows (same PO + part, different amounts) that tie to
+        # one HASP order under one reference number. Each row alone fails the
+        # qty comparison, but when the siblings' COMBINED qty and total match
+        # the HASP group, the qty is split — not incorrect. PO+Part matches
+        # only: PO-only would compare per-part TX sums to whole-PO totals.
+        dup_rows = to_num(row.get("Duplicate PO Rows"))
+        dup_qty = to_num(row.get("Duplicate PO Combined Qty"))
+        dup_total = to_num(row.get("Duplicate PO Combined Total"))
+        split_order = (
+            match.match_type == MATCH_PO_PART
+            and (not pd.isna(dup_rows)) and float(dup_rows) > 1
+            and num_equal(dup_qty, hasp_qty, QTY_TOL)
+            and num_equal(dup_total, match.hasp_invoice_amount, AMOUNT_TOL)
+        )
+        if split_order:
+            reason = (
+                f"Invoice is one of {int(dup_rows)} BDSI rows on this PO/part; their combined qty "
+                f"({format_qty(dup_qty)}) and combined total ({format_currency(dup_total)}) match the "
+                "HASP order — the order was split across multiple BDSI invoices, qty is not incorrect."
+            )
+            if has_clearing:
+                cat, suffix = paid_category_for_clearing(dup_total, match.hasp_invoice_amount)
+                return cat, reason + suffix
+            return CAT_H13_PAYMENT_PENDING, reason + " No clearing number pulled from HASP."
         overdelivered = (
             (not pd.isna(inv_qty)) and (not pd.isna(hasp_qty))
             and (float(hasp_qty) - float(inv_qty)) > QTY_TOL
@@ -1834,6 +1886,25 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
                 CAT_H11_OVERPAYMENT_ADDL,
                 f"HASP unit price ({hasp_price:,.2f}) exceeds contract price ({contract_by_date:,.2f}); Review Overpayment."
             )
+
+        # H21 — effective-price underbilling: the HASP unit-price field
+        # agrees with the contract, but the HASP invoiced amount divided by
+        # qty is below the contract price — Honeywell is still set to
+        # underpay, so an ERS adjustment is due.
+        if on_contract:
+            contract_num = to_num(contract_by_date)
+            qty_num = to_num(row.get("Qty"))
+            hasp_amt_num = to_num(row.get("HASP Invoice Amount"))
+            if (
+                (not pd.isna(contract_num)) and (not pd.isna(qty_num)) and float(qty_num) > 0
+                and (not pd.isna(hasp_amt_num))
+                and (float(contract_num) - float(hasp_amt_num) / float(qty_num)) > PRICE_TOL
+            ):
+                return CAT_H21_ERS_ADJUSTMENT, (
+                    f"HASP invoiced amount ({format_currency(hasp_amt_num)}) divided by qty "
+                    f"({format_qty(qty_num)}) is below the contract price ({format_currency(contract_num)}); "
+                    "ERS adjustment needed."
+                )
 
         # --- Legacy mismatch check (only when price_match is False) ---
         if on_contract and (match.price_match is False):
@@ -2086,23 +2157,37 @@ def build_output_comment(category: str, row: pd.Series, reason: str = "") -> str
         contract_value = to_num(row.get("Contract Price (by Invoice Date)"))
         net_matches_contract = contract_price_matches(contract_value, sap_net_prices)
         net_text = " & ".join(format_currency(p) for p in sap_net_prices) or "UNKNOWN"
+        # Effective-price underbilling: the unit prices alone can look fine,
+        # so call out when the HASP invoiced amount falls below qty x contract.
+        amount_short_clause = ""
+        qty_num = to_num(row.get("Qty"))
+        hasp_amt_num = to_num(row.get("HASP Invoice Amount"))
+        if (
+            (not pd.isna(contract_value)) and (not pd.isna(qty_num)) and float(qty_num) > 0
+            and (not pd.isna(hasp_amt_num))
+            and (float(contract_value) - float(hasp_amt_num) / float(qty_num)) > PRICE_TOL
+        ):
+            amount_short_clause = (
+                f"; HASP invoiced amount {format_currency(hasp_amt_num)} is below qty x contract "
+                f"({format_qty(qty_num)} x {format_currency(contract_value)})"
+            )
         if net_matches_contract is True:
             return (
                 f"{TODAY_MMDD}: ERS ADJUSTMENT READY. PO {po} ME2N net price {net_text} "
                 f"matches contract price {contract_price}; ready for ERS adjustment "
-                f"(HASP unit price {hasp_price}, invoice price {inv_price})."
+                f"(HASP unit price {hasp_price}, invoice price {inv_price}){amount_short_clause}."
             )
         if net_matches_contract is False:
             return (
                 f"{TODAY_MMDD}: ERS ADJUSTMENT - PRICE UPDATE NEEDED. PO {po} ME2N net price {net_text} "
                 f"does not match contract price {contract_price}; buyer needs to update the PO price "
-                f"before the ERS adjustment (HASP unit price {hasp_price}, invoice price {inv_price})."
+                f"before the ERS adjustment (HASP unit price {hasp_price}, invoice price {inv_price}){amount_short_clause}."
             )
         # No ME2N net price available to verify PO pricing
         return (
             f"{TODAY_MMDD}: ERS ADJUSTMENT. PO {po} contract price {contract_price} "
             f"vs HASP unit price {hasp_price} and invoice price {inv_price}; ERS adjustment needed; "
-            f"ME2N net price unavailable to confirm PO pricing."
+            f"ME2N net price unavailable to confirm PO pricing{amount_short_clause}."
         )
     if category == CAT_H22_CREDIT_NOTE:
         indicators = str(row.get("SAP Deletion Indicators", "") or "").strip() or "L"

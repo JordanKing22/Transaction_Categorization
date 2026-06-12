@@ -176,6 +176,17 @@ TX_ROWS = [
     dict(po="A100000033", invoice_no="RET1", part="RET-1", qty=5, price=5.0, total=25.0),
     dict(po="A100000034", invoice_no="RET2", part="RET-2", qty=5, price=5.0, total=25.0),
     dict(po="A100000035", invoice_no="QTY4", part="QTY-4", qty=10, price=5.0, total=50.0),
+    # Orders split across duplicate BDSI rows (same PO + part)
+    dict(po="A100000036", invoice_no="DUP1", part="DUP-1", qty=4, price=5.0, total=20.0),
+    dict(po="A100000036", invoice_no="DUP2", part="DUP-1", qty=6, price=5.0, total=30.0),
+    dict(po="A100000037", invoice_no="DUP3", part="DUP-2", qty=4, price=5.0, total=20.0),
+    dict(po="A100000037", invoice_no="DUP4", part="DUP-2", qty=6, price=5.0, total=30.0),
+    dict(po="A100000038", invoice_no="DUP5", part="DUP-3", qty=4, price=5.0, total=20.0),
+    dict(po="A100000038", invoice_no="DUP6", part="DUP-3", qty=6, price=5.0, total=30.0),
+    dict(po="A100000039", invoice_no="DUP7", part="DUP-4", qty=4, price=5.0, total=20.0),
+    dict(po="A100000039", invoice_no="DUP8", part="DUP-4", qty=6, price=5.0, total=35.0),
+    # ERS via effective price: unit price matches contract, amount/qty short
+    dict(po="A100000040", invoice_no="ERS5", part="ERS-5", qty=5, price=12.0, total=60.0),
 ]
 
 HASP_ROWS = [
@@ -233,6 +244,15 @@ HASP_ROWS = [
     # (20+20=40) falls short of the invoice total (50) -> not PAID
     dict(po="A100000035", part="QTY-4", qty=6, price=5.0, amount=20.0, receipt="2025-06-05", clearing=5100000403.0),
     dict(po="A100000035", part="QTY-4", qty=6, price=5.0, amount=20.0, receipt="2025-06-20"),
+    # DUP-1/DUP-2: ONE HASP order covering two BDSI rows (4+6=10, $20+$30=$50)
+    dict(po="A100000036", part="DUP-1", qty=10, price=5.0, amount=50.0),
+    dict(po="A100000037", part="DUP-2", qty=10, price=5.0, amount=50.0, clearing=5100000404.0),
+    # DUP-3: combined BDSI qty (10) does not match HASP (12) -> stays H05
+    dict(po="A100000038", part="DUP-3", qty=12, price=5.0, amount=60.0),
+    # DUP-4: combined BDSI total ($55) does not match HASP ($50) -> stays H05
+    dict(po="A100000039", part="DUP-4", qty=10, price=5.0, amount=50.0),
+    # ERS-5: unit price equals contract (12.00) but amount/qty = 10.00
+    dict(po="A100000040", part="ERS-5", qty=5, price=12.0, amount=50.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -247,6 +267,7 @@ CONTRACT_ROWS = [
     ("ERS-4", "CT-ERS4", 12.0),    # net == contract AND HASP billing consistent -> not ERS
     ("NOV-1", "CT-NOV1", "NOVATED"),  # text contract price + price disagreement -> review
     ("NOV-2", "CT-NOV2", "RFQ"),      # text contract price + prices agree -> proceed normally
+    ("ERS-5", "CT-ERS5", 12.0),    # unit price ok but HASP amount/qty below contract -> H21
 ]
 
 ME2N_ROWS = [
@@ -581,6 +602,47 @@ class CategorizationTests(unittest.TestCase):
         self.assertNotEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
         self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
         self.assertIn("does not cover the invoice total", r["Reason"])
+
+    # ----- Orders split across duplicate BDSI rows -----
+
+    def test_split_order_rows_are_payment_pending(self):
+        """Two BDSI rows (qty 4 + 6) tie to ONE HASP order (10/$50 under one
+        reference): combined qty and total match -> H13 for both, not H05."""
+        for inv in ("DUP1", "DUP2"):
+            r = self.row(inv)
+            self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING, inv)
+            self.assertIn("one of 2 BDSI rows", r["Reason"])
+            self.assertIn("split across multiple BDSI invoices", r["Reason"])
+
+    def test_split_order_rows_with_clearing_are_paid(self):
+        """Same split shape with a clearing number on the HASP order -> H12."""
+        for inv in ("DUP3", "DUP4"):
+            r = self.row(inv)
+            self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET, inv)
+            self.assertIn("PAID.", r["Output Comment"])
+
+    def test_split_order_requires_combined_qty_match(self):
+        """Combined BDSI qty 10 vs HASP 12 -> still a genuine qty problem."""
+        for inv in ("DUP5", "DUP6"):
+            self.assertEqual(self.row(inv)["Category"], ct.CAT_H05_INCORRECT_QTY, inv)
+
+    def test_split_order_requires_combined_amount_match(self):
+        """Combined BDSI total $55 vs HASP $50 -> stays H05; a qty-sum
+        coincidence alone must not flip the category."""
+        for inv in ("DUP7", "DUP8"):
+            self.assertEqual(self.row(inv)["Category"], ct.CAT_H05_INCORRECT_QTY, inv)
+
+    # ----- ERS via effective price (amount divided by qty) -----
+
+    def test_ers_when_effective_price_below_contract(self):
+        """HASP unit price equals contract (12.00) but HASP amount/qty =
+        50/5 = 10.00 falls below contract -> H21 ERS adjustment."""
+        r = self.row("ERS5")
+        self.assertEqual(r["Category"], ct.CAT_H21_ERS_ADJUSTMENT)
+        self.assertIn("divided by qty", r["Reason"])
+        self.assertIn("below the contract price", r["Reason"])
+        self.assertIn("below qty x contract", r["Output Comment"])
+        self.assertIn("$50.00", r["Output Comment"])
 
     # ----- Output comments are populated and dynamic for every category -----
 
