@@ -226,6 +226,13 @@ TX_ROWS = [
     dict(po="A100000059", invoice_no="RTE1", part="RTE-1", qty=5, price=5.0, total=25.0),
     dict(po="A100000060", invoice_no="RTE2", part="RTE-2", qty=5, price=5.0, total=25.0),
     dict(po="A100000061", invoice_no="RTE3", part="RTE-3", qty=5, price=5.0, total=25.0),
+    # REV1-REV5: reversals (positive qty, negative amount) net the received
+    # qty; only a FULLY returned shipment goes to H20
+    dict(po="A100000062", invoice_no="REV1", part="REV-1", qty=5, price=5.0, total=25.0),
+    dict(po="A100000063", invoice_no="REV2", part="REV-2", qty=5, price=5.0, total=25.0),
+    dict(po="A100000064", invoice_no="REV3", part="REV-3", qty=5, price=5.0, total=25.0),
+    dict(po="A100000065", invoice_no="REV4", part="REV-4", qty=5, price=5.0, total=25.0),
+    dict(po="A100000066", invoice_no="REV5", part="REV-5", qty=5, price=5.0, total=25.0),
 ]
 
 # Receipt date strictly before INVOICE_DATE for the delivered-before-invoiced rows
@@ -354,6 +361,24 @@ HASP_ROWS = [
     dict(po="A100000059", part="RTE-1", qty=5, price=5.0, amount=30.0),
     dict(po="A100000060", part="RTE-2", qty=5, price=5.0, amount=30.0),
     dict(po="A100000061", part="RTE-3", qty=5, price=5.0, amount=30.0),
+    # REV1: shipment + full reversal under the SAME reference
+    dict(po="A100000062", part="REV-1", qty=5, price=5.0, amount=25.0, ref=9701),
+    dict(po="A100000062", part="REV-1", qty=5, price=5.0, amount=-25.0, ref=9701),
+    # REV2: matched shipment fine; ANOTHER reference fully returned
+    dict(po="A100000063", part="REV-2", qty=5, price=5.0, amount=25.0, ref=9711),
+    dict(po="A100000063", part="REV-2", qty=3, price=5.0, amount=15.0, ref=9712),
+    dict(po="A100000063", part="REV-2", qty=3, price=5.0, amount=-15.0, ref=9712),
+    # REV3: ship + reversal + re-ship under one reference (nets to 5)
+    dict(po="A100000064", part="REV-3", qty=5, price=5.0, amount=25.0, ref=9721),
+    dict(po="A100000064", part="REV-3", qty=5, price=5.0, amount=-25.0, ref=9721),
+    dict(po="A100000064", part="REV-3", qty=5, price=5.0, amount=25.0, ref=9721),
+    # REV4: PO-only (part differs) + full reversal
+    dict(po="A100000065", part="REV-4X", qty=5, price=5.0, amount=25.0, ref=9731),
+    dict(po="A100000065", part="REV-4X", qty=5, price=5.0, amount=-25.0, ref=9731),
+    # REV5: PO-only ship + reversal + re-ship (nets to the invoice qty)
+    dict(po="A100000066", part="REV-5X", qty=5, price=5.0, amount=25.0, ref=9741),
+    dict(po="A100000066", part="REV-5X", qty=5, price=5.0, amount=-25.0, ref=9741),
+    dict(po="A100000066", part="REV-5X", qty=5, price=5.0, amount=25.0, ref=9741),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -972,6 +997,48 @@ class CategorizationTests(unittest.TestCase):
         review."""
         r = self.row("RTE3")
         self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+
+    # ----- Reversals: net returned qty; fully returned shipments -> H20 -----
+
+    def test_fully_returned_shipment_is_h20(self):
+        """Ship 5 + reversal 5 (positive qty, negative amount) under one
+        reference nets the received qty to zero -> H20 with the reversal
+        explained, never paid/pending."""
+        r = self.row("REV1")
+        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertIn("fully returned/canceled", r["Reason"])
+        self.assertIn("9701", r["Output Comment"])
+        self.assertNotIn("PAID", r["Output Comment"])
+
+    def test_reversal_on_other_reference_does_not_poison_match(self):
+        """A different reference's fully-returned shipment must not affect
+        the matched one -> Payment Pending on the clean reference."""
+        r = self.row("REV2")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        comment = r["Output Comment"]
+        self.assertIn("9711", comment)
+        self.assertNotIn("9712", comment)
+
+    def test_reversal_netted_by_reshipment_is_ok(self):
+        """Ship + reversal + re-ship under one reference: the reversal qty
+        deducts and the netted qty lines up with the invoice -> the shipment
+        is OK, Payment Pending."""
+        r = self.row("REV3")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+
+    def test_po_only_fully_returned_shipment_is_h20(self):
+        """PO-only match whose only reference was fully returned -> H20."""
+        r = self.row("REV4")
+        self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertIn("fully returned/canceled", r["Reason"])
+
+    def test_po_only_reversal_netted_by_reshipment_is_ok(self):
+        """PO-only ship + reversal + re-ship nets to the invoice qty -> the
+        netted whole-PO totals line up, Payment Pending."""
+        r = self.row("REV5")
+        self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
 
     # ----- Output comments are populated and dynamic for every category -----
 

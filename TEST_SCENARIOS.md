@@ -78,6 +78,8 @@ Run with:
 | `PEND_PO_ONLY_SINGLE_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9601<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9602, rcpt 2025-07-20 | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = True; comment has `9601`; comment omits `9602`, `UNKNOWN DATE` |
 | `PAID_PO_ONLY_SINGLE_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9611, cleared<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9612, rcpt 2025-07-20, cleared | — | — | **H12 – Paid, Not Offset**; match `PO_ONLY_FALLBACK`; comment has `9611`; comment omits `9612` |
 | `PEND_MULTI_EST_DATES` | qty 5 @ 5.0 = 25.0 | qty 2 @ 5.0 amt 10.0, est 2025-07-15<br>qty 3 @ 5.0 amt 15.0, est 2025-07-20 | — | — | **H13 - Payment Pending**; comment has `07/15/25 & 07/20/25`; comment omits `UNKNOWN DATE` |
+| `PEND_REVERSAL_RESHIPPED` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, ref 9651<br>qty 5 @ 5.0 amt -25.0, ref 9651<br>qty 5 @ 5.0 amt 25.0, ref 9651 | — | — | **H13 - Payment Pending** |
+| `PEND_REVERSAL_OTHER_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, ref 9661<br>qty 3 @ 5.0 amt 15.0, ref 9662<br>qty 3 @ 5.0 amt -15.0, ref 9662 | — | — | **H13 - Payment Pending**; comment has `9661`; comment omits `9662` |
 | `PEND_RFQ_PRICES_AGREE` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0 | — | RFQ | **H13 - Payment Pending** |
 | `PEND_ERS_SCALE_ARTIFACT` | qty 5 @ 12.0 = 60.0 | qty 5 @ 0.12 amt 60.0 | ordered 5, TBD 0, net 12.0 | 12.0 | **H13 - Payment Pending** |
 | `PEND_PRICE_WITHIN_TOL` | qty 5 @ 10.005 = 50.03 | qty 5 @ 10.0 amt 50.0 | — | — | **H13 - Payment Pending** |
@@ -193,6 +195,8 @@ Run with:
 | `H20_CLEARING_SHORT_PAYMENT` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 40.0, cleared | — | — | **H20 - Honeywell Action Required**; reason has `does not cover the invoice total` |
 | `H20_AMOUNT_OVER_WITH_CLEARING` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 60.0, cleared | — | — | **H20 - Honeywell Action Required** |
 | `H20_AMOUNT_MISMATCH_NO_CLEARING` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 60.0 | — | — | **H20 - Honeywell Action Required** |
+| `H20_REVERSAL_FULLY_RETURNED` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, ref 9671<br>qty 5 @ 5.0 amt -25.0, ref 9671 | — | — | **H20 - Honeywell Action Required**; comment has `9671`; reason has `fully returned/canceled` |
+| `H20_REVERSAL_PO_ONLY` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9681<br>qty 5 @ 5.0 amt -25.0, part OTHER-NAME, ref 9681 | — | — | **H20 - Honeywell Action Required**; match `PO_ONLY_FALLBACK`; reason has `fully returned/canceled` |
 | `H20_NO_SAP_SIGNAL` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 30.0 | ordered 10, TBD 0 | — | **H20 - Honeywell Action Required** |
 | `H20_NOVATED_PRICE_DISAGREES` | qty 5 @ 7.0 = 35.0 | qty 5 @ 5.0 amt 25.0 | — | NOVATED | **H20 - Honeywell Action Required**; reason has `NOVATED` |
 | `H20_PO_ONLY_AMOUNT_MISMATCH` | qty 5 @ 5.0 = 25.0 | qty 5 @ 6.0 amt 30.0, part OTHER-NAME | — | — | **H20 - Honeywell Action Required**; match `PO_ONLY_FALLBACK` |

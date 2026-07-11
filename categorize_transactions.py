@@ -218,6 +218,9 @@ class MatchResult:
     # Per-reference summed amounts aligned 1:1 with hasp_reference_numbers,
     # '' when the matched lines don't warrant a split (see payments_by_reference).
     hasp_payment_amounts: str = ""
+    # References (among the matched shipment's) that carry a reversal line:
+    # positive qty with a negative invoice amount = shipment returned/canceled.
+    hasp_reversal_refs: str = ""
     hasp_paid_dates: str = ""
     hasp_est_payment_dates: str = ""
     hasp_clearing_numbers: str = ""
@@ -403,6 +406,41 @@ def payments_by_reference(refs, amounts, qtys=None) -> Tuple[str, str]:
     if has_blank_ref or (len(keys) < 2 and not dropped):
         return refs_text, ""
     return refs_text, " & ".join(str(sums[k]) for k in keys)
+
+def fully_returned_references(refs, qtys, amounts, restrict_to=None) -> str:
+    """References whose shipment was FULLY returned/canceled.
+
+    A line with a positive quantity but a negative invoice amount is a
+    reversal: its quantity deducts from the reference's running received
+    quantity instead of adding. A reference is fully returned when it has at
+    least one reversal line and its netted quantity is ~zero — partial
+    returns simply net and flow through the normal rules.
+
+    refs/qtys/amounts are equal-length iterables from the same lines.
+    restrict_to (a set of normalized reference keys) limits the result to the
+    matched shipment's references; None considers every reference.
+    Returns the ' & '-joined normalized references, '' when none."""
+    net_qty: Dict[str, float] = {}
+    has_reversal: Dict[str, bool] = {}
+    order = []
+    for r, q, a in zip(refs, qtys, amounts):
+        key = "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+        if not key or (restrict_to is not None and key not in restrict_to):
+            continue
+        qn, an = to_num(q), to_num(a)
+        if pd.isna(qn):
+            continue
+        reversal = qn > QTY_TOL and (not pd.isna(an)) and an < -AMOUNT_TOL
+        if key not in net_qty:
+            net_qty[key] = 0.0
+            has_reversal[key] = False
+            order.append(key)
+        net_qty[key] += -qn if reversal else qn
+        has_reversal[key] = has_reversal[key] or reversal
+    return " & ".join(
+        k for k in order if has_reversal[k] and abs(net_qty[k]) <= QTY_TOL
+    )
+
 
 def multiple_refs_same_gr_date(receipt_dates, refs) -> bool:
     """True when any single goods-receipt date among the lines carries two or
@@ -862,9 +900,18 @@ def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None)
     if relevant_pos is not None:
         hasp = hasp[hasp["PO_norm"].isin(relevant_pos)]
 
+    # Signed quantity: reversal lines (positive qty, NEGATIVE invoice amount
+    # = shipment returned/canceled) deduct their quantity from the running
+    # received qty instead of adding it. All qty totals and the line-level
+    # matching quantities below net reversals this way.
+    _qty_num = pd.to_numeric(hasp["Qty"], errors="coerce")
+    _amt_num = pd.to_numeric(hasp["Invoice Amount"], errors="coerce")
+    signed_qty = _qty_num.mask((_qty_num > QTY_TOL) & (_amt_num < -AMOUNT_TOL), -_qty_num)
+    hasp = hasp.assign(_qty_signed=signed_qty)
+
     # Aggregations shared by both key levels (PO+Part and PO-only).
     common_aggs = dict(
-        hasp_qty_total=("Qty", "sum"),
+        hasp_qty_total=("_qty_signed", "sum"),
         hasp_invoice_amount=("Invoice Amount", "sum"),
         hasp_receipt_date=("Receipt Date", "max"),
         hasp_line_count=("PO_norm", "size"),
@@ -907,18 +954,21 @@ def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None)
         return pd.Series({
             "hasp_reference_numbers": refs_text,
             "hasp_payment_amounts": amounts_text,
+            "hasp_reversal_refs": fully_returned_references(
+                df["Reference Number"], df["Qty"], df["Invoice Amount"]
+            ),
             "hasp_multi_ref_same_gr_date": multiple_refs_same_gr_date(
                 df["Receipt Date"], df["Reference Number"]
             ),
         })
 
-    ref_cols = ["hasp_reference_numbers", "hasp_payment_amounts"]
+    ref_cols = ["hasp_reference_numbers", "hasp_payment_amounts", "hasp_reversal_refs"]
     merged_levels = []
     for keys, grp in ((["PO_norm", "Part_norm"], grp_po_part), (["PO_norm"], grp_po_only)):
         # Max qty received on any single receipt date per group (undated
         # lines form one bucket).
         per_date = (
-            hasp.groupby(keys + ["Receipt Date"], dropna=False)["Qty"].sum()
+            hasp.groupby(keys + ["Receipt Date"], dropna=False)["_qty_signed"].sum()
             .groupby(level=keys).max()
             .rename("hasp_max_same_date_qty").reset_index()
         )
@@ -944,7 +994,7 @@ def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None)
     ]
     lines = hasp[cols_keep].copy()
     lines["_receipt_dt"] = pd.to_datetime(lines["Receipt Date"], errors="coerce")
-    lines["_qty_f"] = pd.to_numeric(lines["Qty"], errors="coerce")
+    lines["_qty_f"] = hasp["_qty_signed"]
     hasp_lines_by_po_part = dict(iter(lines.groupby(["PO_norm", "Part_norm"], dropna=False)))
     hasp_lines_by_po = dict(iter(lines.groupby("PO_norm", dropna=False)))
 
@@ -1067,18 +1117,34 @@ def prepare_contract_indexes(contract_df: Optional[pd.DataFrame]) -> Optional[Di
 
 def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
                              row: pd.Series, norm_recovered_only: bool,
-                             match_type: str = MATCH_PO_PART) -> MatchResult:
+                             match_type: str = MATCH_PO_PART,
+                             all_lines_df: Optional[pd.DataFrame] = None) -> MatchResult:
     """Build a MatchResult by aggregating the selected subset of HASP lines.
     sel_df columns are guaranteed by prepare_hasp_indexes' line map.
 
     match_type=MATCH_PO_ONLY marks a subset chosen from the whole PO's lines
     (part-level match failed): the HASP unit price is not comparable to the
-    input part there, so price fields follow the PO-only conventions."""
+    input part there, so price fields follow the PO-only conventions.
+
+    all_lines_df: the full line pool the subset was chosen from — reversal
+    lines (positive qty, negative amount) under the matched references are
+    netted there even when the subset itself excluded them."""
     qty = row.get("Qty")
     price = row.get("Unit Price")
     total = row.get("Total Invoice")
 
-    qty_sum = float(sel_df["Qty"].sum())
+    sel_refs = {
+        strip_excel_float_suffix(str(r).strip())
+        for r in sel_df["Reference Number"]
+        if not pd.isna(r) and str(r).strip()
+    }
+    reversal_pool = all_lines_df if all_lines_df is not None else sel_df
+    reversal_refs = fully_returned_references(
+        reversal_pool["Reference Number"], reversal_pool["Qty"],
+        reversal_pool["Invoice Amount"], restrict_to=sel_refs,
+    )
+
+    qty_sum = float(sel_df["_qty_f"].sum())  # signed: reversal lines deduct
     unit_price = first_nonna(sel_df["Unit Price"])
     inv_amt_sum = float(sel_df["Invoice Amount"].sum())
     receipt_date = sel_df["_receipt_dt"].max()
@@ -1088,7 +1154,7 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
     )
 
     max_same_date_qty = (
-        sel_df.groupby(sel_df["_receipt_dt"], dropna=False)["Qty"]
+        sel_df.groupby(sel_df["_receipt_dt"], dropna=False)["_qty_f"]
         .sum().max()
     )
 
@@ -1141,6 +1207,7 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
         normalization_recovered_po_match=recovered_local,
         hasp_reference_numbers=ref_numbers,
         hasp_payment_amounts=payment_amounts,
+        hasp_reversal_refs=reversal_refs,
         hasp_paid_dates=join_unique_dates(sel_df["Paid Date"]),
         hasp_est_payment_dates=join_unique_dates(sel_df["Est. Paymt. Date"]),
         hasp_clearing_numbers=join_unique_text(sel_df["Clearing Number"]),
@@ -1341,7 +1408,9 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
         if lines_df is not None and not lines_df.empty:
             subset, subset_reason = find_line_subset_match(lines_df, qty, inv_dt)
             if subset is not None:
-                return build_line_subset_result(subset, subset_reason, row, norm_recovered_only)
+                return build_line_subset_result(
+                    subset, subset_reason, row, norm_recovered_only, all_lines_df=lines_df
+                )
 
     # PO-only fallback whose whole-PO qty total disagrees with the invoice:
     # try to identify the shipment by a single GR/reference before comparing
@@ -1352,7 +1421,8 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             subset, subset_reason = find_po_only_reference_match(po_lines, qty, inv_dt)
             if subset is not None:
                 return build_line_subset_result(
-                    subset, subset_reason, row, norm_recovered_only, match_type=MATCH_PO_ONLY
+                    subset, subset_reason, row, norm_recovered_only,
+                    match_type=MATCH_PO_ONLY, all_lines_df=po_lines,
                 )
 
     recovered = bool(
@@ -1379,6 +1449,7 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
         normalization_recovered_po_match=recovered,
         hasp_reference_numbers=best_row.get("hasp_reference_numbers", ""),
         hasp_payment_amounts=str(best_row.get("hasp_payment_amounts", "") or ""),
+        hasp_reversal_refs=str(best_row.get("hasp_reversal_refs", "") or ""),
         hasp_paid_dates=best_row.get("hasp_paid_dates", ""),
         hasp_clearing_numbers=best_row.get("hasp_clearing_numbers", ""),
         hasp_line_count=int(best_row.get("hasp_line_count", 0)),
@@ -1824,6 +1895,20 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         return CAT_H11_OVERPAYMENT, (
             "HASP shows a negative amount for the matched lines — a return/credit, not a payment"
             + (" — despite the clearing number." if has_clearing else ".")
+        )
+
+    # ------------------------
+    # H20 — fully returned / canceled shipment. Reversal lines (POSITIVE
+    # quantity, NEGATIVE invoice amount) deduct from the running received
+    # qty; partial returns simply net into the totals and flow through the
+    # normal rules. But when the matched reference's netted qty is zero the
+    # whole shipment came back — review, never a payment label.
+    # ------------------------
+    if match.found and str(match.hasp_reversal_refs or "").strip():
+        return CAT_H20_HONEYWELL_ACTION, (
+            f"Shipment under reference {format_id_list(match.hasp_reversal_refs)} was fully "
+            "returned/canceled: reversal lines (positive qty, negative invoice amount) net "
+            "its received quantity to zero."
         )
 
     # ------------------------
@@ -2420,6 +2505,10 @@ def match_result_from_output_row(row: pd.Series) -> MatchResult:
             "" if pd.isna(row.get("HASP Payment Amounts", ""))
             else str(row.get("HASP Payment Amounts", ""))
         ),
+        hasp_reversal_refs=(
+            "" if pd.isna(row.get("HASP Reversal References", ""))
+            else str(row.get("HASP Reversal References", ""))
+        ),
         hasp_paid_dates=row.get("HASP Paid Dates", ""),
         hasp_est_payment_dates=row.get("HASP Est. Paymt. Dates", ""),
         hasp_clearing_numbers=row.get("HASP Clearing Numbers", ""),
@@ -2502,6 +2591,7 @@ def process_workbook(input_file: str,
             "Matched HASP Normalized POs": match.matched_hasp_norm_pos,
             "HASP Reference Numbers": match.hasp_reference_numbers,
             "HASP Payment Amounts": match.hasp_payment_amounts,
+            "HASP Reversal References": match.hasp_reversal_refs,
             "HASP Paid Dates": match.hasp_paid_dates,
             "HASP Est. Paymt. Dates": match.hasp_est_payment_dates,
             "HASP Clearing Numbers": match.hasp_clearing_numbers,
