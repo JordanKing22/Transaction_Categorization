@@ -946,6 +946,7 @@ def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None)
     lines["_receipt_dt"] = pd.to_datetime(lines["Receipt Date"], errors="coerce")
     lines["_qty_f"] = pd.to_numeric(lines["Qty"], errors="coerce")
     hasp_lines_by_po_part = dict(iter(lines.groupby(["PO_norm", "Part_norm"], dropna=False)))
+    hasp_lines_by_po = dict(iter(lines.groupby("PO_norm", dropna=False)))
 
     # Group keys are unique, so the aggregate frames collapse to one row per
     # key — keyed dicts make the per-transaction candidate lookup O(1).
@@ -957,6 +958,7 @@ def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None)
         },
         "grp_po_only": {r["PO_norm"]: r for _, r in grp_po_only.iterrows()},
         "hasp_lines_by_po_part": hasp_lines_by_po_part,
+        "hasp_lines_by_po": hasp_lines_by_po,
     }
 
 
@@ -1064,9 +1066,14 @@ def prepare_contract_indexes(contract_df: Optional[pd.DataFrame]) -> Optional[Di
 # =============================================================================
 
 def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
-                             row: pd.Series, norm_recovered_only: bool) -> MatchResult:
+                             row: pd.Series, norm_recovered_only: bool,
+                             match_type: str = MATCH_PO_PART) -> MatchResult:
     """Build a MatchResult by aggregating the selected subset of HASP lines.
-    sel_df columns are guaranteed by prepare_hasp_indexes' line map."""
+    sel_df columns are guaranteed by prepare_hasp_indexes' line map.
+
+    match_type=MATCH_PO_ONLY marks a subset chosen from the whole PO's lines
+    (part-level match failed): the HASP unit price is not comparable to the
+    input part there, so price fields follow the PO-only conventions."""
     qty = row.get("Qty")
     price = row.get("Unit Price")
     total = row.get("Total Invoice")
@@ -1093,19 +1100,40 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
     if recovered_local:
         reason_local += " PO normalization likely recovered at least one match that raw text would have missed."
 
+    if match_type == MATCH_PO_ONLY:
+        # Part-level match failed: the subset's unit price is not comparable
+        # to the input part; material only carried when unambiguous.
+        distinct_parts = {str(x).strip() for x in sel_df["Part_norm"].fillna("") if str(x).strip()}
+        po_only_part = sole_distinct_part(sel_df["Part_norm"])
+        price_fields = dict(
+            hasp_unit_price=np.nan,
+            price_match=None,
+            hasp_blank_part_all=not distinct_parts,
+            hasp_distinct_part_count=len(distinct_parts),
+            hasp_part_norm=po_only_part,
+            hasp_part_raw_text=first_nonblank_norm_text(sel_df["Part Number"]) if po_only_part else "",
+            details=f"PO-only match using a subset of HASP lines (count={int(len(sel_df))}); part-level match failed.",
+        )
+    else:
+        price_fields = dict(
+            hasp_unit_price=unit_price,
+            price_match=num_equal(price, unit_price, PRICE_TOL),
+            # All lines in sel_df share one (PO_norm, Part_norm) key by construction
+            hasp_part_norm=str(sel_df["Part_norm"].iloc[0] or ""),
+            hasp_part_raw_text=first_nonblank_norm_text(sel_df["Part Number"]),
+            details=f"Matched on normalized PO + Part using a subset of HASP lines (count={int(len(sel_df))}).",
+        )
+
     return MatchResult(
         found=True,
-        match_type=MATCH_PO_PART,
+        match_type=match_type,
         po_found=True,
         candidate_count=int(len(sel_df)),
         hasp_qty_total=qty_sum,
-        hasp_unit_price=unit_price,
         hasp_invoice_amount=inv_amt_sum,
         hasp_receipt_date=receipt_date,
         qty_match=num_equal(qty, qty_sum, QTY_TOL),
-        price_match=num_equal(price, unit_price, PRICE_TOL),
         amount_match=num_equal(total, inv_amt_sum, AMOUNT_TOL),
-        details=f"Matched on normalized PO + Part using a subset of HASP lines (count={int(len(sel_df))}).",
         match_reason=reason_local,
         matched_hasp_rows=safe_join(sel_df["_hasp_row"]),
         matched_hasp_raw_pos=safe_join(sel_df["PO Raw"]),
@@ -1117,13 +1145,11 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
         hasp_est_payment_dates=join_unique_dates(sel_df["Est. Paymt. Date"]),
         hasp_clearing_numbers=join_unique_text(sel_df["Clearing Number"]),
         hasp_line_count=int(len(sel_df)),
-        # All lines in sel_df share one (PO_norm, Part_norm) key by construction
-        hasp_part_norm=str(sel_df["Part_norm"].iloc[0] or ""),
-        hasp_part_raw_text=first_nonblank_norm_text(sel_df["Part Number"]),
         hasp_max_same_date_qty=max_same_date_qty,
         hasp_multi_ref_same_gr_date=multiple_refs_same_gr_date(
             sel_df["Receipt Date"], sel_df["Reference Number"]
         ),
+        **price_fields,
     )
 
 
@@ -1209,6 +1235,40 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
     return None, ""
 
 
+def find_po_only_reference_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optional[pd.DataFrame], str]:
+    """
+    Reference-level shipment matching for PO-only fallbacks: the whole-PO
+    aggregate spans every shipment on the PO (often far beyond the
+    DATE_MATCH_TOL_DAYS receipt window), so its qty total fails the
+    comparison even when one shipment is the obvious match. A shipment can
+    usually be identified by a single GR/reference: pick the reference whose
+    lines sum to the exact invoice qty. Among several candidates, one with a
+    receipt on/shortly after the invoice date wins.
+    Returns (selected lines, reason) or (None, "").
+    """
+    qty_n = to_num(qty)
+    if pd.isna(qty_n):
+        return None, ""
+    ref_keys = lines_df["Reference Number"].map(
+        lambda r: "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+    )
+    groups = [
+        sub for key, sub in lines_df.groupby(ref_keys)
+        if key and num_equal(sub["_qty_f"].sum(), float(qty_n), QTY_TOL)
+    ]
+    if not groups:
+        return None, ""
+    reason = (
+        "PO exists in HASP but part-level match failed; a single HASP reference's lines "
+        "match the invoice qty exactly (shipment identified by its GR/reference)."
+    )
+    chosen = next(
+        (g for g in groups if any(receipt_date_ok(d, inv_dt) for d in g["_receipt_dt"])),
+        groups[0],
+    )
+    return chosen, reason
+
+
 def select_hasp_candidates(po: str, part, indexes: dict) -> Tuple[Optional[pd.Series], str]:
     """Pick the aggregate candidate: (PO + Part) first, then PO-only fallback.
     Group keys are unique, so each level yields at most one row."""
@@ -1282,6 +1342,18 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             subset, subset_reason = find_line_subset_match(lines_df, qty, inv_dt)
             if subset is not None:
                 return build_line_subset_result(subset, subset_reason, row, norm_recovered_only)
+
+    # PO-only fallback whose whole-PO qty total disagrees with the invoice:
+    # try to identify the shipment by a single GR/reference before comparing
+    # against the (often multi-shipment) whole-PO aggregate.
+    if match_type_used == MATCH_PO_ONLY and not num_equal(qty, best_row.get("hasp_qty_total"), QTY_TOL):
+        po_lines = indexes.get("hasp_lines_by_po", {}).get(po)
+        if po_lines is not None and not po_lines.empty:
+            subset, subset_reason = find_po_only_reference_match(po_lines, qty, inv_dt)
+            if subset is not None:
+                return build_line_subset_result(
+                    subset, subset_reason, row, norm_recovered_only, match_type=MATCH_PO_ONLY
+                )
 
     recovered = bool(
         norm_recovered_only
@@ -2012,6 +2084,19 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
         if cat != CAT_H12_PAID_NOT_OFFSET:
             return cat, base_reason + suffix
+    # HASP alone could not decide — let SAP me2n state arbitrate before
+    # sending the row to manual review: open delivery on the material means
+    # a POD is what's missing; delivery complete but 'Still to be invoiced'
+    # open means the invoice never landed in SAP.
+    if sap_line_match_found:
+        if (not pd.isna(sap_tbd_qty_match)) and (abs(float(sap_tbd_qty_match)) > QTY_TOL):
+            return CAT_H07_POD_REQUESTED, base_reason + (
+                " ME2N shows open delivery (TBD != 0) for the material — POD required."
+            )
+        if (not pd.isna(sap_tbi_qty_match)) and (abs(float(sap_tbi_qty_match)) > QTY_TOL):
+            return CAT_H16_INVOICE_REQUESTED, base_reason + (
+                " ME2N shows delivery complete but 'Still to be invoiced' open — invoice missing in SAP."
+            )
     return CAT_H20_HONEYWELL_ACTION, base_reason
 
 # =============================================================================
@@ -2059,7 +2144,14 @@ def build_h13_pending_comment(row: pd.Series) -> str:
     planned_value = row.get("HASP Est. Paymt. Dates", row.get("Est. Paymt. Date"))
     planned_dt = pd.to_datetime(planned_value, errors="coerce")
     receipt_dt = pd.to_datetime(row.get("HASP Receipt Date"), errors="coerce")
-    planned_text = planned_dt.strftime("%m/%d/%y") if pd.notna(planned_dt) else "UNKNOWN DATE"
+    if pd.notna(planned_dt):
+        planned_text = planned_dt.strftime("%m/%d/%y")
+    else:
+        # A shipment received/paid across several dates arrives as an
+        # already-formatted ' & '-joined list (join_unique_dates), which a
+        # single-date parse rejects — show the list, not UNKNOWN DATE.
+        planned_str = "" if pd.isna(planned_value) else str(planned_value).strip()
+        planned_text = planned_str if planned_str else "UNKNOWN DATE"
     receipt_text = receipt_dt.strftime("%m/%d/%y") if pd.notna(receipt_dt) else "UNKNOWN DATE"
     ref_text = format_id_list(row.get("HASP Reference Numbers", "")) or "UNKNOWN REFERENCE"
     return (

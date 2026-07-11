@@ -92,6 +92,28 @@ SCENARIOS += [
       hasp=[dict(part="NAMED-PART", qty=5, price=5.0, amount=25.0)],
       category=ct.CAT_H13_PAYMENT_PENDING, match_type=ct.MATCH_PO_ONLY,
       flags={FLAG_PART: False}),
+    # PO-only where the whole-PO qty spans several shipments: the reference
+    # whose lines sum to the invoice qty identifies the shipment
+    S("PEND_PO_ONLY_SINGLE_REF",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(part="OTHER-NAME", qty=5, price=5.0, amount=25.0, ref=9601),
+            dict(part="OTHER-NAME", qty=8, price=5.0, amount=40.0, ref=9602, receipt=LATER_RECEIPT)],
+      category=ct.CAT_H13_PAYMENT_PENDING, match_type=ct.MATCH_PO_ONLY,
+      flags={FLAG_PART: True},
+      comment_contains=["9601"], comment_excludes=["9602", "UNKNOWN DATE"]),
+    S("PAID_PO_ONLY_SINGLE_REF",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(part="OTHER-NAME", qty=5, price=5.0, amount=25.0, ref=9611, clearing=CLR + 913),
+            dict(part="OTHER-NAME", qty=8, price=5.0, amount=40.0, ref=9612, receipt=LATER_RECEIPT, clearing=CLR + 913)],
+      category=ct.CAT_H12_PAID_NOT_OFFSET, match_type=ct.MATCH_PO_ONLY,
+      comment_contains=["9611"], comment_excludes=["9612"]),
+    # Shipment received across two dates: BOTH est. payment dates appear
+    S("PEND_MULTI_EST_DATES",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(qty=2, price=5.0, amount=10.0, est="2025-07-15"),
+            dict(qty=3, price=5.0, amount=15.0, est="2025-07-20")],
+      category=ct.CAT_H13_PAYMENT_PENDING,
+      comment_contains=["07/15/25 & 07/20/25"], comment_excludes=["UNKNOWN DATE"]),
     # Text contract price (RFQ) with agreeing prices proceeds normally
     S("PEND_RFQ_PRICES_AGREE",
       tx=dict(qty=5, price=5.0, total=25.0),
@@ -199,6 +221,12 @@ SCENARIOS += [
       tx=dict(qty=5, price=5.0, total=25.0),
       hasp=[dict(qty=0, price=5.0, amount=0.0)],
       category=ct.CAT_H05_INCORRECT_QTY),
+    # PO-only where NO single reference's lines sum to the invoice qty
+    S("QTY_PO_ONLY_NO_REF_MATCH",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(part="OTHER-NAME", qty=3, price=5.0, amount=15.0, ref=9621),
+            dict(part="OTHER-NAME", qty=8, price=5.0, amount=40.0, ref=9622, receipt=LATER_RECEIPT)],
+      category=ct.CAT_H05_INCORRECT_QTY, match_type=ct.MATCH_PO_ONLY),
     # Early receipt exists but without the exact invoice qty -> stays H05
     S("QTY_EARLY_NO_EXACT",
       tx=dict(qty=9, price=5.0, total=45.0),
@@ -358,6 +386,13 @@ SCENARIOS += [
       hasp=[dict(qty=10, price=5.0, amount=50.0)],
       me2n=[dict(ordered=10, tbd=6)],
       category=ct.CAT_H13_PAYMENT_PENDING),
+    # H20 fallback: HASP amount inconclusive, ME2N open delivery -> POD
+    S("POD_H20_FALLBACK_TBD_OPEN",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(qty=5, price=5.0, amount=30.0)],
+      me2n=[dict(ordered=10, tbd=6)],
+      category=ct.CAT_H07_POD_REQUESTED,
+      reason_contains=["POD required"]),
     # SAP ordered != invoice qty keeps the POD branch out (partial billed)
     S("POD_SKIPPED_ORDERED_DIFFERS",
       tx=dict(qty=4, price=5.0, total=20.0),
@@ -380,6 +415,13 @@ SCENARIOS += [
       tx=dict(qty=5, price=5.0, total=25.0),
       me2n=[dict(ordered=5, tbd=0, tbi=4)],
       category=ct.CAT_H16_INVOICE_REQUESTED, match_type=ct.MATCH_NO_PO),
+    # H20 fallback: HASP amount inconclusive, delivery complete + TBI open
+    S("IRQ_H20_FALLBACK_TBI_OPEN",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(qty=5, price=5.0, amount=30.0)],
+      me2n=[dict(ordered=10, tbd=0, tbi=4)],
+      category=ct.CAT_H16_INVOICE_REQUESTED,
+      reason_contains=["invoice missing in SAP"]),
     S("IRQ_SKIPPED_HASP_OK",
       tx=dict(qty=5, price=5.0, total=25.0),
       hasp=[dict(qty=5, price=5.0, amount=25.0)],
@@ -456,6 +498,12 @@ SCENARIOS += [
     S("H20_AMOUNT_MISMATCH_NO_CLEARING",
       tx=dict(qty=10, price=5.0, total=50.0),
       hasp=[dict(qty=10, price=5.0, amount=60.0)],
+      category=ct.CAT_H20_HONEYWELL_ACTION),
+    # Inconclusive HASP amount with NO open SAP quantities -> review stays
+    S("H20_NO_SAP_SIGNAL",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(qty=5, price=5.0, amount=30.0)],
+      me2n=[dict(ordered=10, tbd=0, tbi=0)],
       category=ct.CAT_H20_HONEYWELL_ACTION),
     # NOVATED contract price with disagreeing invoice/HASP prices
     S("H20_NOVATED_PRICE_DISAGREES",

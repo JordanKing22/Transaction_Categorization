@@ -75,6 +75,9 @@ Run with:
 | `PEND_PO_ONLY_PART_DIFF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = True |
 | `PAID_PO_ONLY_PART_DIFF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, cleared | — | — | **H12 – Paid, Not Offset**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = True |
 | `PEND_PO_ONLY_BLANK_PART` | qty 5 @ 5.0 = 25.0; blank part | qty 5 @ 5.0 amt 25.0, part NAMED-PART | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = False |
+| `PEND_PO_ONLY_SINGLE_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9601<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9602, rcpt 2025-07-20 | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = True; comment has `9601`; comment omits `9602`, `UNKNOWN DATE` |
+| `PAID_PO_ONLY_SINGLE_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9611, cleared<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9612, rcpt 2025-07-20, cleared | — | — | **H12 – Paid, Not Offset**; match `PO_ONLY_FALLBACK`; comment has `9611`; comment omits `9612` |
+| `PEND_MULTI_EST_DATES` | qty 5 @ 5.0 = 25.0 | qty 2 @ 5.0 amt 10.0, est 2025-07-15<br>qty 3 @ 5.0 amt 15.0, est 2025-07-20 | — | — | **H13 - Payment Pending**; comment has `07/15/25 & 07/20/25`; comment omits `UNKNOWN DATE` |
 | `PEND_RFQ_PRICES_AGREE` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0 | — | RFQ | **H13 - Payment Pending** |
 | `PEND_ERS_SCALE_ARTIFACT` | qty 5 @ 12.0 = 60.0 | qty 5 @ 0.12 amt 60.0 | ordered 5, TBD 0, net 12.0 | 12.0 | **H13 - Payment Pending** |
 | `PEND_PRICE_WITHIN_TOL` | qty 5 @ 10.005 = 50.03 | qty 5 @ 10.0 amt 50.0 | — | — | **H13 - Payment Pending** |
@@ -99,6 +102,7 @@ Run with:
 | `QTY_GROUP_SHORT` | qty 9 @ 5.0 = 45.0 | qty 3 @ 5.0 amt 15.0, ref 9201<br>qty 3 @ 5.0 amt 15.0, ref 9202 | — | — | **H05 - Incorrect Quantity** |
 | `QTY_SPLIT_COMBINED_MISMATCH` | qty 4 @ 5.0 = 20.0 (+1 sibling BDSI row) | qty 12 @ 5.0 amt 60.0 | — | — | **H05 - Incorrect Quantity** |
 | `QTY_NOTHING_RECEIVED` | qty 5 @ 5.0 = 25.0 | qty 0 @ 5.0 amt 0.0 | — | — | **H05 - Incorrect Quantity** |
+| `QTY_PO_ONLY_NO_REF_MATCH` | qty 5 @ 5.0 = 25.0 | qty 3 @ 5.0 amt 15.0, part OTHER-NAME, ref 9621<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9622, rcpt 2025-07-20 | — | — | **H05 - Incorrect Quantity**; match `PO_ONLY_FALLBACK` |
 | `QTY_EARLY_NO_EXACT` | qty 9 @ 5.0 = 45.0 | qty 4 @ 5.0 amt 20.0, rcpt 2025-05-10<br>qty 3 @ 5.0 amt 15.0 | — | — | **H05 - Incorrect Quantity**; Delivered Before Invoiced = False |
 
 ## H04 — Incorrect Price
@@ -153,6 +157,7 @@ Run with:
 | `POD_HASP_SHORT_TBD_OPEN` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 45.0 | ordered 10, TBD 6 | — | **H07 - POD Requested**; comment has `still to be delivered` |
 | `POD_NO_HASP_TBD_OPEN` | qty 10 @ 5.0 = 50.0 | — | ordered 10, TBD 6 | — | **H07 - POD Requested**; match `NO_PO_MATCH` |
 | `POD_SKIPPED_HASP_OK` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 50.0 | ordered 10, TBD 6 | — | **H13 - Payment Pending** |
+| `POD_H20_FALLBACK_TBD_OPEN` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 30.0 | ordered 10, TBD 6 | — | **H07 - POD Requested**; reason has `POD required` |
 | `POD_SKIPPED_ORDERED_DIFFERS` | qty 4 @ 5.0 = 20.0 | qty 4 @ 5.0 amt 20.0 | ordered 10, TBD 6 | — | **H13 - Payment Pending** |
 
 ## H16 — Invoice Requested
@@ -161,6 +166,7 @@ Run with:
 |---|---|---|---|---|---|
 | `IRQ_HASP_SHORT_TBI_OPEN` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 20.0 | ordered 5, TBD 0, TBI 4 | — | **H16 - Invoice Requested**; comment has `still to be invoiced` |
 | `IRQ_NO_HASP_TBI_OPEN` | qty 5 @ 5.0 = 25.0 | — | ordered 5, TBD 0, TBI 4 | — | **H16 - Invoice Requested**; match `NO_PO_MATCH` |
+| `IRQ_H20_FALLBACK_TBI_OPEN` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 30.0 | ordered 10, TBD 0, TBI 4 | — | **H16 - Invoice Requested**; reason has `invoice missing in SAP` |
 | `IRQ_SKIPPED_HASP_OK` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0 | ordered 5, TBD 0, TBI 4 | — | **H13 - Payment Pending** |
 
 ## H22 — Credit Note
@@ -187,6 +193,7 @@ Run with:
 | `H20_CLEARING_SHORT_PAYMENT` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 40.0, cleared | — | — | **H20 - Honeywell Action Required**; reason has `does not cover the invoice total` |
 | `H20_AMOUNT_OVER_WITH_CLEARING` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 60.0, cleared | — | — | **H20 - Honeywell Action Required** |
 | `H20_AMOUNT_MISMATCH_NO_CLEARING` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 60.0 | — | — | **H20 - Honeywell Action Required** |
+| `H20_NO_SAP_SIGNAL` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 30.0 | ordered 10, TBD 0 | — | **H20 - Honeywell Action Required** |
 | `H20_NOVATED_PRICE_DISAGREES` | qty 5 @ 7.0 = 35.0 | qty 5 @ 5.0 amt 25.0 | — | NOVATED | **H20 - Honeywell Action Required**; reason has `NOVATED` |
 | `H20_PO_ONLY_AMOUNT_MISMATCH` | qty 5 @ 5.0 = 25.0 | qty 5 @ 6.0 amt 30.0, part OTHER-NAME | — | — | **H20 - Honeywell Action Required**; match `PO_ONLY_FALLBACK` |
 

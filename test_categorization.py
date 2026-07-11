@@ -73,7 +73,8 @@ def build_tx(rows) -> pd.DataFrame:
 def build_hasp(rows) -> pd.DataFrame:
     """rows: dicts with po, part, qty, price, amount, clearing (optional),
     receipt (optional, defaults to RECEIPT_DATE), ref (optional reference
-    number, defaults to a distinct 9000+i per line)."""
+    number, defaults to a distinct 9000+i per line), est (optional est.
+    payment date, defaults to 2025-07-15)."""
     hasp = blank_frame(len(rows), 27)  # through column AA
     for i, r in enumerate(rows):
         hasp.iloc[i, col("B")] = r.get("ref", 9000 + i)  # reference number
@@ -83,7 +84,7 @@ def build_hasp(rows) -> pd.DataFrame:
         hasp.iloc[i, col("J")] = "EA"
         hasp.iloc[i, col("L")] = r["price"]
         hasp.iloc[i, col("M")] = r["amount"]
-        hasp.iloc[i, col("Q")] = "2025-07-15"           # est. payment date
+        hasp.iloc[i, col("Q")] = r.get("est", "2025-07-15")  # est. payment date
         hasp.iloc[i, col("AA")] = r.get("receipt", RECEIPT_DATE)
         if r.get("clearing") is not None:
             hasp.iloc[i, col("R")] = "2025-06-20"       # paid date
@@ -213,6 +214,18 @@ TX_ROWS = [
     dict(po="A100000053", invoice_no="IRQ2", part="IRQ-2", qty=5, price=5.0, total=25.0),
     # ERS6: invoice AND HASP both below contract -> still an ERS adjustment
     dict(po="A100000054", invoice_no="ERS6", part="ERS-6", qty=5, price=8.0, total=40.0),
+    # POR1-POR3: PO-only matches where the whole-PO qty spans several
+    # shipments; a single GR/reference identifies the right one (POR3: none does)
+    dict(po="A100000055", invoice_no="POR1", part="POR-1", qty=5, price=5.0, total=25.0),
+    dict(po="A100000056", invoice_no="POR2", part="POR-2", qty=5, price=5.0, total=25.0),
+    dict(po="A100000057", invoice_no="POR3", part="POR-3", qty=5, price=5.0, total=25.0),
+    # MDT1: shipment received/paid across multiple dates -> all est. payment
+    # dates shown in the pending comment (never UNKNOWN DATE)
+    dict(po="A100000058", invoice_no="MDT1", part="MDT-1", qty=5, price=5.0, total=25.0),
+    # RTE1-RTE3: HASP amount inconclusive -> ME2N state arbitrates before H20
+    dict(po="A100000059", invoice_no="RTE1", part="RTE-1", qty=5, price=5.0, total=25.0),
+    dict(po="A100000060", invoice_no="RTE2", part="RTE-2", qty=5, price=5.0, total=25.0),
+    dict(po="A100000061", invoice_no="RTE3", part="RTE-3", qty=5, price=5.0, total=25.0),
 ]
 
 # Receipt date strictly before INVOICE_DATE for the delivered-before-invoiced rows
@@ -324,6 +337,23 @@ HASP_ROWS = [
     dict(po="A100000053", part="IRQ-2", qty=5, price=5.0, amount=25.0),
     # ERS6: HASP billed at 9.00, below the 10.00 contract
     dict(po="A100000054", part="ERS-6", qty=5, price=9.0, amount=45.0),
+    # POR1: different part; ref 9501's lines sum to the invoice qty, 9502 is
+    # a later, larger shipment on the same PO
+    dict(po="A100000055", part="POR-1X", qty=5, price=5.0, amount=25.0, ref=9501),
+    dict(po="A100000055", part="POR-1X", qty=8, price=5.0, amount=40.0, ref=9502, receipt="2025-07-20"),
+    # POR2: same shape, cleared with a covering payment
+    dict(po="A100000056", part="POR-2X", qty=5, price=5.0, amount=25.0, ref=9511, clearing=5100000408.0),
+    dict(po="A100000056", part="POR-2X", qty=8, price=5.0, amount=40.0, ref=9512, receipt="2025-07-20", clearing=5100000408.0),
+    # POR3 (control): no reference's lines sum to the invoiced 5
+    dict(po="A100000057", part="POR-3X", qty=3, price=5.0, amount=15.0, ref=9521),
+    dict(po="A100000057", part="POR-3X", qty=8, price=5.0, amount=40.0, ref=9522, receipt="2025-07-20"),
+    # MDT1: two-line delivery with different est. payment dates
+    dict(po="A100000058", part="MDT-1", qty=2, price=5.0, amount=10.0, est="2025-07-15"),
+    dict(po="A100000058", part="MDT-1", qty=3, price=5.0, amount=15.0, est="2025-07-20"),
+    # RTE1-RTE3: qty agrees but the HASP amount does not tie out
+    dict(po="A100000059", part="RTE-1", qty=5, price=5.0, amount=30.0),
+    dict(po="A100000060", part="RTE-2", qty=5, price=5.0, amount=30.0),
+    dict(po="A100000061", part="RTE-3", qty=5, price=5.0, amount=30.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -348,6 +378,11 @@ ME2N_ROWS = [
     dict(po="A100000001", material="ERS-1", ordered=5, tbd=0, tbi=0, net_price=12.0),
     dict(po="A100000004", material="ERS-2", ordered=5, tbd=0, tbi=0, net_price=9.0),
     dict(po="A100000054", material="ERS-6", ordered=5, tbd=0, tbi=0, net_price=9.0),
+    # RTE1-RTE3: ordered != invoice qty keeps the early SAP block out; only
+    # the H20 fallback may consult these (open TBD / open TBI / neither)
+    dict(po="A100000059", material="RTE-1", ordered=10, tbd=6),
+    dict(po="A100000060", material="RTE-2", ordered=10, tbd=0, tbi=4),
+    dict(po="A100000061", material="RTE-3", ordered=10, tbd=0, tbi=0),
     dict(po="A100000007", material="POD-1", ordered=10, tbd=6),
     dict(po="A100000008", material="POD-2", ordered=10, tbd=6),
     dict(po="A200000009", material="POD-3", ordered=10, tbd=6),
@@ -872,6 +907,71 @@ class CategorizationTests(unittest.TestCase):
         self.assertIn("8851", comment)
         self.assertNotIn("8852", comment)
         self.assertIn("$30.00", comment)
+
+    # ----- PO-only shipments identified by a single GR/reference -----
+
+    def test_po_only_single_reference_shipment_is_pending(self):
+        """Whole-PO qty (13) disagrees with the invoice (5), but reference
+        9501's lines sum to exactly 5: the shipment is identified by its
+        GR/reference -> Payment Pending, scoped to that reference, with the
+        est. payment date shown (carried from the selected lines)."""
+        r = self.row("POR1")
+        self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        self.assertTrue(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+        comment = r["Output Comment"]
+        self.assertIn("9501", comment)
+        self.assertNotIn("9502", comment)
+        self.assertIn("07/15/25", comment)
+        self.assertNotIn("UNKNOWN DATE", comment)
+
+    def test_po_only_single_reference_shipment_paid(self):
+        """Same shape with a clearing number covering the invoice -> PAID,
+        still scoped to the matching reference."""
+        r = self.row("POR2")
+        self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        comment = r["Output Comment"]
+        self.assertIn("9511", comment)
+        self.assertNotIn("9512", comment)
+
+    def test_po_only_without_reference_qty_match_stays_incorrect_qty(self):
+        """No reference's lines sum to the invoiced qty -> the qty problem is
+        genuine, H05 stays."""
+        r = self.row("POR3")
+        self.assertEqual(r["Category"], ct.CAT_H05_INCORRECT_QTY)
+
+    # ----- Multi-date shipments show all dates, never UNKNOWN DATE -----
+
+    def test_pending_comment_shows_all_est_payment_dates(self):
+        """A shipment received across two dates carries two est. payment
+        dates; the pending comment lists both instead of UNKNOWN DATE."""
+        r = self.row("MDT1")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        self.assertIn("07/15/25 & 07/20/25", r["Output Comment"])
+        self.assertNotIn("UNKNOWN DATE", r["Output Comment"])
+
+    # ----- H20 fallback: ME2N state arbitrates before manual review -----
+
+    def test_h20_fallback_open_delivery_routes_to_pod(self):
+        """Qty agrees but the HASP amount is inconclusive; ME2N shows open
+        delivery for the material -> POD Requested, not H20."""
+        r = self.row("RTE1")
+        self.assertEqual(r["Category"], ct.CAT_H07_POD_REQUESTED)
+        self.assertIn("POD required", r["Reason"])
+
+    def test_h20_fallback_open_tbi_routes_to_invoice_requested(self):
+        """Same inconclusive HASP but delivery complete with 'Still to be
+        invoiced' open -> Invoice Requested, not H20."""
+        r = self.row("RTE2")
+        self.assertEqual(r["Category"], ct.CAT_H16_INVOICE_REQUESTED)
+        self.assertIn("invoice missing in SAP", r["Reason"])
+
+    def test_h20_fallback_without_sap_signal_stays_h20(self):
+        """No open TBD/TBI on the material -> the row still needs manual
+        review."""
+        r = self.row("RTE3")
+        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
 
     # ----- Output comments are populated and dynamic for every category -----
 
