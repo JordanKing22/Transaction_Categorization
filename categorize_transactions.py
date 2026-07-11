@@ -1302,6 +1302,59 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
     return None, ""
 
 
+def expand_subset_with_same_reference_lines(sel_df: pd.DataFrame, reason: str,
+                                            po_lines: Optional[pd.DataFrame],
+                                            row: pd.Series) -> Tuple[pd.DataFrame, str]:
+    """The transaction's qty x unit price sometimes differs from its invoiced
+    total (freight/fees embedded in the total). That is fine when the unit
+    price lines up and the amount paid under the matched reference — the
+    matched line plus other lines sharing its reference anywhere on the PO —
+    equals the invoiced total: those same-reference lines are pulled into the
+    match so amounts, payment coverage, and comments compare against what was
+    actually paid. Otherwise (any condition failing) the subset is returned
+    unchanged. The original lines stay first so part/price fields remain
+    anchored to the matched line."""
+    qty_n = to_num(row.get("Qty"))
+    price_n = to_num(row.get("Unit Price"))
+    total_n = to_num(row.get("Total Invoice"))
+    if po_lines is None or pd.isna(qty_n) or pd.isna(price_n) or pd.isna(total_n):
+        return sel_df, reason
+    # Only the embedded-fee shape: the invoiced total is NOT qty x price ...
+    if num_equal(qty_n * price_n, total_n, AMOUNT_TOL):
+        return sel_df, reason
+    # ... the unit price agrees with the matched line ...
+    if not num_equal(price_n, first_nonna(sel_df["Unit Price"]), PRICE_TOL):
+        return sel_df, reason
+    # ... and the plain subset amount does not already tie out.
+    if num_equal(total_n, float(sel_df["Invoice Amount"].sum()), AMOUNT_TOL):
+        return sel_df, reason
+
+    sel_refs = {
+        strip_excel_float_suffix(str(r).strip())
+        for r in sel_df["Reference Number"]
+        if not pd.isna(r) and str(r).strip()
+    }
+    if not sel_refs:
+        return sel_df, reason
+    ref_keys = po_lines["Reference Number"].map(
+        lambda r: "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+    )
+    extras = po_lines[ref_keys.isin(sel_refs) & ~po_lines.index.isin(sel_df.index)]
+    if extras.empty:
+        return sel_df, reason
+    expanded = pd.concat([sel_df, extras])
+    # The reference's lines must cover the invoiced total exactly and leave
+    # the (reversal-netted) quantity untouched.
+    if not num_equal(total_n, float(expanded["Invoice Amount"].sum()), AMOUNT_TOL):
+        return sel_df, reason
+    if not num_equal(qty_n, float(expanded["_qty_f"].sum()), QTY_TOL):
+        return sel_df, reason
+    return expanded, reason + (
+        " Invoiced total exceeds qty x unit price; lines sharing the matched reference "
+        "cover the total exactly and were included in the match."
+    )
+
+
 def find_po_only_reference_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optional[pd.DataFrame], str]:
     """
     Reference-level shipment matching for PO-only fallbacks: the whole-PO
@@ -1408,6 +1461,9 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
         if lines_df is not None and not lines_df.empty:
             subset, subset_reason = find_line_subset_match(lines_df, qty, inv_dt)
             if subset is not None:
+                subset, subset_reason = expand_subset_with_same_reference_lines(
+                    subset, subset_reason, indexes.get("hasp_lines_by_po", {}).get(po), row
+                )
                 return build_line_subset_result(
                     subset, subset_reason, row, norm_recovered_only, all_lines_df=lines_df
                 )

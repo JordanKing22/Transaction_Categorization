@@ -238,6 +238,12 @@ TX_ROWS = [
     dict(po="A100000067", invoice_no="NOV3", part="NOV-3", qty=5, price=5.0, total=25.0),
     dict(po="A100000068", invoice_no="NOV4", part="NOV-4", qty=5, price=5.0, total=25.0),
     dict(po="A100000069", invoice_no="NOV5", part="NOV-5", qty=5, price=5.0, total=25.0),
+    # FEE1-FEE4: transaction total embeds a fee (qty x price != total); fine
+    # when the unit price agrees and the reference's lines cover the total
+    dict(po="A100000070", invoice_no="FEE1", part="FEE-1", qty=5, price=5.0, total=27.5),
+    dict(po="A100000071", invoice_no="FEE2", part="FEE-2", qty=5, price=5.0, total=27.5),
+    dict(po="A100000072", invoice_no="FEE3", part="FEE-3", qty=5, price=5.0, total=28.0),
+    dict(po="A100000073", invoice_no="FEE4", part="FEE-4", qty=5, price=6.0, total=27.5),
 ]
 
 # Receipt date strictly before INVOICE_DATE for the delivered-before-invoiced rows
@@ -389,6 +395,19 @@ HASP_ROWS = [
     # NOV4: HASP unit price missing entirely
     dict(po="A100000068", part="NOV-4", qty=5, price=None, amount=25.0),
     dict(po="A100000069", part="NOV-5", qty=5, price=0.05, amount=25.0, clearing=5100000409.0),
+    # FEE1: shipment line + blank-part fee line under the SAME reference;
+    # together they cover the invoiced 27.50
+    dict(po="A100000070", part="FEE-1", qty=5, price=5.0, amount=25.0, ref=9801),
+    dict(po="A100000070", part="", qty=0, price=0.0, amount=2.5, ref=9801),
+    # FEE2: same shape, cleared
+    dict(po="A100000071", part="FEE-2", qty=5, price=5.0, amount=25.0, ref=9811, clearing=5100000410.0),
+    dict(po="A100000071", part="", qty=0, price=0.0, amount=2.5, ref=9811, clearing=5100000410.0),
+    # FEE3 (control): reference lines sum to 27.50, invoice asks 28.00
+    dict(po="A100000072", part="FEE-3", qty=5, price=5.0, amount=25.0, ref=9821),
+    dict(po="A100000072", part="", qty=0, price=0.0, amount=2.5, ref=9821),
+    # FEE4 (control): unit price disagrees (6.00 vs 5.00)
+    dict(po="A100000073", part="FEE-4", qty=5, price=5.0, amount=25.0, ref=9831),
+    dict(po="A100000073", part="", qty=0, price=0.0, amount=2.5, ref=9831),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -1033,6 +1052,39 @@ class CategorizationTests(unittest.TestCase):
         review."""
         r = self.row("RTE3")
         self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+
+    # ----- Transaction totals with embedded fees (qty x price != total) -----
+
+    def test_tx_fee_covered_by_same_reference_is_pending(self):
+        """Invoice total 27.50 embeds a fee (qty 5 x 5.00 = 25.00), the unit
+        price agrees, and the reference's lines (shipment + blank-part fee
+        line) sum to exactly 27.50 -> Payment Pending with the reference's
+        real total quoted."""
+        r = self.row("FEE1")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        self.assertIn("cover the total exactly", str(r["Match Reason"]))
+        comment = r["Output Comment"]
+        self.assertIn("$27.50", comment)
+        self.assertIn("9801", comment)
+
+    def test_tx_fee_covered_by_same_reference_is_paid(self):
+        """Same shape with a covering clearing number -> PAID for the full
+        27.50, not a false 'short payment' review."""
+        r = self.row("FEE2")
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+        self.assertIn("$27.50", r["Output Comment"])
+
+    def test_tx_fee_not_covered_stays_review(self):
+        """Reference lines sum to 27.50 but the invoice asks 28.00 -> no
+        expansion, the amount genuinely does not tie out -> review."""
+        r = self.row("FEE3")
+        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+
+    def test_tx_fee_with_price_disagreement_is_incorrect_price(self):
+        """The fee acceptance requires the unit price to line up: invoice
+        6.00 vs HASP 5.00 -> the pricing rules decide (H04), no expansion."""
+        r = self.row("FEE4")
+        self.assertEqual(r["Category"], ct.CAT_H04_INCORRECT_PRICE)
 
     # ----- Reversals: net returned qty; fully returned shipments -> H20 -----
 

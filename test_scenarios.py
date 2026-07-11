@@ -135,6 +135,20 @@ SCENARIOS += [
       hasp=[dict(qty=5, price=5.0, amount=25.0)],
       contract="RFQ",
       category=ct.CAT_H13_PAYMENT_PENDING),
+    # Transaction total embeds a fee (qty x price != total): fine when the
+    # unit price agrees and the reference's lines cover the total exactly
+    S("PEND_TX_FEE_SAME_REF",
+      tx=dict(qty=5, price=5.0, total=27.5),
+      hasp=[dict(qty=5, price=5.0, amount=25.0, ref=9691),
+            dict(part="", qty=0, price=0.0, amount=2.5, ref=9691)],
+      category=ct.CAT_H13_PAYMENT_PENDING,
+      comment_contains=["$27.50", "9691"]),
+    S("PAID_TX_FEE_SAME_REF",
+      tx=dict(qty=5, price=5.0, total=27.5),
+      hasp=[dict(qty=5, price=5.0, amount=25.0, ref=9692, clearing=CLR + 915),
+            dict(part="", qty=0, price=0.0, amount=2.5, ref=9692, clearing=CLR + 915)],
+      category=ct.CAT_H12_PAID_NOT_OFFSET,
+      comment_contains=["$27.50"]),
     # NOVATED contract: prices agree after SAP price-unit normalization
     # (invoice 5.00 vs HASP 0.05 per-100) -> no contract rejection
     S("PEND_NOVATED_SCALE_AGREE",
@@ -548,6 +562,12 @@ SCENARIOS += [
             dict(part="OTHER-NAME", qty=5, price=5.0, amount=-25.0, ref=9681)],
       category=ct.CAT_H20_HONEYWELL_ACTION, match_type=ct.MATCH_PO_ONLY,
       reason_contains=["fully returned/canceled"]),
+    # Embedded fee NOT covered by the reference's lines -> review stays
+    S("H20_TX_FEE_NOT_COVERED",
+      tx=dict(qty=5, price=5.0, total=28.0),
+      hasp=[dict(qty=5, price=5.0, amount=25.0, ref=9693),
+            dict(part="", qty=0, price=0.0, amount=2.5, ref=9693)],
+      category=ct.CAT_H20_HONEYWELL_ACTION),
     # Inconclusive HASP amount with NO open SAP quantities -> review stays
     S("H20_NO_SAP_SIGNAL",
       tx=dict(qty=5, price=5.0, total=25.0),
