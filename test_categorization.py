@@ -233,6 +233,11 @@ TX_ROWS = [
     dict(po="A100000064", invoice_no="REV3", part="REV-3", qty=5, price=5.0, total=25.0),
     dict(po="A100000065", invoice_no="REV4", part="REV-4", qty=5, price=5.0, total=25.0),
     dict(po="A100000066", invoice_no="REV5", part="REV-5", qty=5, price=5.0, total=25.0),
+    # NOV3-NOV5: NOVATED contract must not reject rows whose pricing agrees
+    # on both sides (incl. SAP price-unit scale) or lacks a HASP price
+    dict(po="A100000067", invoice_no="NOV3", part="NOV-3", qty=5, price=5.0, total=25.0),
+    dict(po="A100000068", invoice_no="NOV4", part="NOV-4", qty=5, price=5.0, total=25.0),
+    dict(po="A100000069", invoice_no="NOV5", part="NOV-5", qty=5, price=5.0, total=25.0),
 ]
 
 # Receipt date strictly before INVOICE_DATE for the delivered-before-invoiced rows
@@ -379,6 +384,11 @@ HASP_ROWS = [
     dict(po="A100000066", part="REV-5X", qty=5, price=5.0, amount=25.0, ref=9741),
     dict(po="A100000066", part="REV-5X", qty=5, price=5.0, amount=-25.0, ref=9741),
     dict(po="A100000066", part="REV-5X", qty=5, price=5.0, amount=25.0, ref=9741),
+    # NOV3/NOV5: HASP unit price stored per-100 (0.05 vs invoice 5.00)
+    dict(po="A100000067", part="NOV-3", qty=5, price=0.05, amount=25.0),
+    # NOV4: HASP unit price missing entirely
+    dict(po="A100000068", part="NOV-4", qty=5, price=None, amount=25.0),
+    dict(po="A100000069", part="NOV-5", qty=5, price=0.05, amount=25.0, clearing=5100000409.0),
     # A100000005 (NEG1), A200000009 (POD3), A100000014 (SUM1), and
     # A300000015 (POI1) intentionally absent from HASP
 ]
@@ -394,6 +404,9 @@ CONTRACT_ROWS = [
     ("ERS-4", "CT-ERS4", 12.0),    # net == contract AND HASP billing consistent -> not ERS
     ("NOV-1", "CT-NOV1", "NOVATED"),  # text contract price + price disagreement -> review
     ("NOV-2", "CT-NOV2", "RFQ"),      # text contract price + prices agree -> proceed normally
+    ("NOV-3", "CT-NOV3", "NOVATED"),  # prices agree after price-unit scale normalization
+    ("NOV-4", "CT-NOV4", "NOVATED"),  # HASP price missing -> not a disagreement, defer
+    ("NOV-5", "CT-NOV5", "NOVATED"),  # like NOV-3 but cleared -> PAID
     ("ERS-5", "CT-ERS5", 12.0),    # unit price ok but HASP amount/qty below contract -> H21
 ]
 
@@ -408,6 +421,8 @@ ME2N_ROWS = [
     dict(po="A100000059", material="RTE-1", ordered=10, tbd=6),
     dict(po="A100000060", material="RTE-2", ordered=10, tbd=0, tbi=4),
     dict(po="A100000061", material="RTE-3", ordered=10, tbd=0, tbi=0),
+    # NOV4: open delivery lets ME2N decide once the NOVATED price can't
+    dict(po="A100000068", material="NOV-4", ordered=10, tbd=6),
     dict(po="A100000007", material="POD-1", ordered=10, tbd=6),
     dict(po="A100000008", material="POD-2", ordered=10, tbd=6),
     dict(po="A200000009", material="POD-3", ordered=10, tbd=6),
@@ -683,6 +698,27 @@ class CategorizationTests(unittest.TestCase):
         self.assertIn("NOVATED", r["Reason"])
         self.assertIn("needs more review", r["Reason"])
         self.assertIn("NOVATED", r["Output Comment"])
+
+    def test_novated_scale_agreement_is_not_rejected(self):
+        """NOVATED contract with invoice 5.00 vs HASP 0.05 (per-100 price
+        unit): pricing agrees on both sides after scale normalization, so
+        the contract must not reject the row -> Payment Pending."""
+        r = self.row("NOV3")
+        self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
+        self.assertIn("agree after price-unit normalization", r["Reason"])
+
+    def test_novated_scale_agreement_with_clearing_is_paid(self):
+        """Same shape with a covering clearing number -> PAID."""
+        r = self.row("NOV5")
+        self.assertEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
+
+    def test_novated_missing_hasp_price_defers_to_me2n(self):
+        """NOVATED with no HASP unit price at all: a missing side is not a
+        price disagreement, so no contract rejection — the row falls
+        through and ME2N (open delivery) decides -> H07."""
+        r = self.row("NOV4")
+        self.assertEqual(r["Category"], ct.CAT_H07_POD_REQUESTED)
+        self.assertNotIn("NOVATED", r["Reason"])
 
     def test_text_contract_price_with_agreeing_prices_proceeds_normally(self):
         """Contract price reads 'RFQ' but invoice and HASP prices agree ->

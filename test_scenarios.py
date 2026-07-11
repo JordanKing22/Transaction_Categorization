@@ -135,6 +135,19 @@ SCENARIOS += [
       hasp=[dict(qty=5, price=5.0, amount=25.0)],
       contract="RFQ",
       category=ct.CAT_H13_PAYMENT_PENDING),
+    # NOVATED contract: prices agree after SAP price-unit normalization
+    # (invoice 5.00 vs HASP 0.05 per-100) -> no contract rejection
+    S("PEND_NOVATED_SCALE_AGREE",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(qty=5, price=0.05, amount=25.0)],
+      contract="NOVATED",
+      category=ct.CAT_H13_PAYMENT_PENDING,
+      reason_contains=["agree after price-unit normalization"]),
+    S("PAID_NOVATED_SCALE_AGREE",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(qty=5, price=0.05, amount=25.0, clearing=CLR + 914)],
+      contract="NOVATED",
+      category=ct.CAT_H12_PAID_NOT_OFFSET),
     # ERS artifact: PO net price matches contract, HASP billing consistent,
     # HASP unit price stored per-100 -> pending, not ERS
     S("PEND_ERS_SCALE_ARTIFACT",
@@ -408,6 +421,14 @@ SCENARIOS += [
       me2n=[dict(ordered=10, tbd=6)],
       category=ct.CAT_H07_POD_REQUESTED,
       reason_contains=["POD required"]),
+    # NOVATED contract + missing HASP price: not a price disagreement, so
+    # no contract rejection - ME2N's open delivery decides instead
+    S("POD_NOVATED_MISSING_HASP_PRICE",
+      tx=dict(qty=5, price=5.0, total=25.0),
+      hasp=[dict(qty=5, price=None, amount=25.0)],
+      me2n=[dict(ordered=10, tbd=6)],
+      contract="NOVATED",
+      category=ct.CAT_H07_POD_REQUESTED),
     # SAP ordered != invoice qty keeps the POD branch out (partial billed)
     S("POD_SKIPPED_ORDERED_DIFFERS",
       tx=dict(qty=4, price=5.0, total=20.0),

@@ -81,6 +81,8 @@ Run with:
 | `PEND_REVERSAL_RESHIPPED` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, ref 9651<br>qty 5 @ 5.0 amt -25.0, ref 9651<br>qty 5 @ 5.0 amt 25.0, ref 9651 | — | — | **H13 - Payment Pending** |
 | `PEND_REVERSAL_OTHER_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, ref 9661<br>qty 3 @ 5.0 amt 15.0, ref 9662<br>qty 3 @ 5.0 amt -15.0, ref 9662 | — | — | **H13 - Payment Pending**; comment has `9661`; comment omits `9662` |
 | `PEND_RFQ_PRICES_AGREE` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0 | — | RFQ | **H13 - Payment Pending** |
+| `PEND_NOVATED_SCALE_AGREE` | qty 5 @ 5.0 = 25.0 | qty 5 @ 0.05 amt 25.0 | — | NOVATED | **H13 - Payment Pending**; reason has `agree after price-unit normalization` |
+| `PAID_NOVATED_SCALE_AGREE` | qty 5 @ 5.0 = 25.0 | qty 5 @ 0.05 amt 25.0, cleared | — | NOVATED | **H12 – Paid, Not Offset** |
 | `PEND_ERS_SCALE_ARTIFACT` | qty 5 @ 12.0 = 60.0 | qty 5 @ 0.12 amt 60.0 | ordered 5, TBD 0, net 12.0 | 12.0 | **H13 - Payment Pending** |
 | `PEND_PRICE_WITHIN_TOL` | qty 5 @ 10.005 = 50.03 | qty 5 @ 10.0 amt 50.0 | — | — | **H13 - Payment Pending** |
 | `PEND_AMOUNT_WITHIN_TOL` | qty 5 @ 10.0 = 50.04 | qty 5 @ 10.0 amt 50.0 | — | — | **H13 - Payment Pending** |
@@ -160,6 +162,7 @@ Run with:
 | `POD_NO_HASP_TBD_OPEN` | qty 10 @ 5.0 = 50.0 | — | ordered 10, TBD 6 | — | **H07 - POD Requested**; match `NO_PO_MATCH` |
 | `POD_SKIPPED_HASP_OK` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 50.0 | ordered 10, TBD 6 | — | **H13 - Payment Pending** |
 | `POD_H20_FALLBACK_TBD_OPEN` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 30.0 | ordered 10, TBD 6 | — | **H07 - POD Requested**; reason has `POD required` |
+| `POD_NOVATED_MISSING_HASP_PRICE` | qty 5 @ 5.0 = 25.0 | qty 5 @ None amt 25.0 | ordered 10, TBD 6 | NOVATED | **H07 - POD Requested** |
 | `POD_SKIPPED_ORDERED_DIFFERS` | qty 4 @ 5.0 = 20.0 | qty 4 @ 5.0 amt 20.0 | ordered 10, TBD 6 | — | **H13 - Payment Pending** |
 
 ## H16 — Invoice Requested

@@ -2110,16 +2110,38 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
                     "Invoice unit price exceeds the contract price; pricing incorrect on vendor side."
                 )
 
-        # Contract price is text like NOVATED/RFQ (under negotiation): when
-        # the invoice price does not agree with HASP, flag for more review;
-        # when the prices agree, proceed normally assuming the price is right.
+        # Contract price is text like NOVATED/RFQ (under negotiation): there
+        # is no usable contract price, so a row is never rejected on
+        # contract grounds. Pricing that agrees on both sides — directly or
+        # after normalizing SAP price-unit scale, and a missing side never
+        # counted as disagreement — proceeds normally; only a genuine
+        # invoice-vs-HASP price disagreement goes to review.
         contract_status_text = norm_text(row.get("Contract Price Status (by Invoice Date)", ""))
         if contract_status_text and pd.isna(to_num(contract_by_date)):
             if match.price_match is False:
-                return CAT_H20_HONEYWELL_ACTION, (
-                    f"Latest contract price is '{contract_status_text}' (not a number); "
-                    "invoice price does not agree with HASP — needs more review."
+                inv_price_n = to_num(row.get("Unit Price"))
+                hasp_price_n = to_num(hasp_price)
+                both_present = not pd.isna(inv_price_n) and not pd.isna(hasp_price_n)
+                scale_agrees = both_present and num_equal(
+                    normalize_like_hasp(inv_price_n, hasp_price_n), hasp_price_n, PRICE_TOL
                 )
+                if both_present and not scale_agrees:
+                    return CAT_H20_HONEYWELL_ACTION, (
+                        f"Latest contract price is '{contract_status_text}' (not a number); "
+                        "invoice price does not agree with HASP — needs more review."
+                    )
+                if scale_agrees and (
+                    num_equal(total, match.hasp_invoice_amount, AMOUNT_TOL)
+                    or pd.isna(to_num(total)) or pd.isna(to_num(match.hasp_invoice_amount))
+                ):
+                    return route_paid_or_pending(
+                        f"Contract price is '{contract_status_text}' (not a number); invoice and HASP "
+                        "prices agree after price-unit normalization — treating the price as right.",
+                        total, match,
+                    )
+                # One price missing (or the amount unresolved): not a
+                # contract rejection — fall through so the catch-all (and
+                # its ME2N fallback) decides whether review is necessary.
             # Prices agree: fall through and treat the price as right.
 
         # No contract reference: use HASP as the price benchmark.
