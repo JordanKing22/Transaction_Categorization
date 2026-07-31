@@ -29,7 +29,7 @@ LATER_RECEIPT = "2025-07-20"   # well after RECEIPT_DATE (2025-06-05)
 CLR = 5300000000               # clearing-number seed
 
 FLAG_MRF = "Multiple References Same GR Date"
-FLAG_PART = "Part Number Mismatch (HASP vs BDSI)"
+FLAG_PART = "Part Number Mismatch (HASP vs Client)"
 FLAG_DBI = "Delivered Before Invoiced"
 
 
@@ -184,7 +184,7 @@ SCENARIOS += [
     S("H20_HASP_AMOUNT_MISSING_NO_CLEARING",
       tx=dict(qty=5, price=10.0, total=50.0),
       hasp=[dict(qty=5, price=10.0, amount=None)],
-      category=ct.CAT_H20_HONEYWELL_ACTION),
+      category=ct.CAT_H20_REVIEW_NEEDED),
     # Aggregated multi-reference order (3+3+3 defeats the pair search)
     S("PAID_MULTI_REF_AGG",
       tx=dict(qty=9, price=5.0, total=45.0),
@@ -211,14 +211,14 @@ SCENARIOS += [
       hasp=[dict(qty=7, price=5.0, amount=35.0, ref=9123, clearing=CLR + 903),
             dict(qty=7, price=5.0, amount=35.0, ref=9124, receipt=LATER_RECEIPT, clearing=CLR + 903)],
       category=ct.CAT_H12_PAID_NOT_OFFSET),
-    # Order split across two BDSI rows whose combined qty/total match HASP
-    S("PEND_SPLIT_BDSI_ORDER",
+    # Order split across two client rows whose combined qty/total match HASP
+    S("PEND_SPLIT_client_ORDER",
       tx=dict(qty=4, price=5.0, total=20.0),
       extra_tx=[dict(qty=6, price=5.0, total=30.0)],
       hasp=[dict(qty=10, price=5.0, amount=50.0)],
       category=ct.CAT_H13_PAYMENT_PENDING,
-      reason_contains=["one of 2 BDSI rows"]),
-    S("PAID_SPLIT_BDSI_ORDER",
+      reason_contains=["one of 2 client rows"]),
+    S("PAID_SPLIT_client_ORDER",
       tx=dict(qty=4, price=5.0, total=20.0),
       extra_tx=[dict(qty=6, price=5.0, total=30.0)],
       hasp=[dict(qty=10, price=5.0, amount=50.0, clearing=CLR + 904)],
@@ -252,7 +252,7 @@ SCENARIOS += [
       hasp=[dict(qty=3, price=5.0, amount=15.0, ref=9201),
             dict(qty=3, price=5.0, amount=15.0, ref=9202)],
       category=ct.CAT_H05_INCORRECT_QTY),
-    # Split BDSI rows whose combined qty does NOT match HASP -> still H05
+    # Split client rows whose combined qty does NOT match HASP -> still H05
     S("QTY_SPLIT_COMBINED_MISMATCH",
       tx=dict(qty=4, price=5.0, total=20.0),
       extra_tx=[dict(qty=6, price=5.0, total=30.0)],
@@ -525,67 +525,67 @@ SCENARIOS += [
 ]
 
 # ---------------------------------------------------------------------------
-# H20 Honeywell Action (manual review)
+# H20 Review Needed (manual review)
 # ---------------------------------------------------------------------------
 SCENARIOS += [
     # Clearing number over a blank paid amount: never PAID
     S("H20_CLEARING_ZERO_AMOUNT",
       tx=dict(qty=5, price=5.0, total=25.0),
       hasp=[dict(qty=5, price=5.0, amount=None, clearing=CLR + 906)],
-      category=ct.CAT_H20_HONEYWELL_ACTION,
+      category=ct.CAT_H20_REVIEW_NEEDED,
       reason_contains=["not confirmed paid"], comment_excludes=["PAID."]),
     # Clearing number but the paid amount is short of the invoice total
     S("H20_CLEARING_SHORT_PAYMENT",
       tx=dict(qty=10, price=5.0, total=50.0),
       hasp=[dict(qty=10, price=5.0, amount=40.0, clearing=CLR + 907)],
-      category=ct.CAT_H20_HONEYWELL_ACTION,
+      category=ct.CAT_H20_REVIEW_NEEDED,
       reason_contains=["does not cover the invoice total"]),
     # HASP amount EXCEEDS the invoice total -> review, not blind PAID
     S("H20_AMOUNT_OVER_WITH_CLEARING",
       tx=dict(qty=10, price=5.0, total=50.0),
       hasp=[dict(qty=10, price=5.0, amount=60.0, clearing=CLR + 908)],
-      category=ct.CAT_H20_HONEYWELL_ACTION),
+      category=ct.CAT_H20_REVIEW_NEEDED),
     S("H20_AMOUNT_MISMATCH_NO_CLEARING",
       tx=dict(qty=10, price=5.0, total=50.0),
       hasp=[dict(qty=10, price=5.0, amount=60.0)],
-      category=ct.CAT_H20_HONEYWELL_ACTION),
+      category=ct.CAT_H20_REVIEW_NEEDED),
     # Fully returned shipment: reversal nets the reference's qty to zero
     S("H20_REVERSAL_FULLY_RETURNED",
       tx=dict(qty=5, price=5.0, total=25.0),
       hasp=[dict(qty=5, price=5.0, amount=25.0, ref=9671),
             dict(qty=5, price=5.0, amount=-25.0, ref=9671)],
-      category=ct.CAT_H20_HONEYWELL_ACTION,
+      category=ct.CAT_H20_REVIEW_NEEDED,
       reason_contains=["fully returned/canceled"], comment_contains=["9671"]),
     S("H20_REVERSAL_PO_ONLY",
       tx=dict(qty=5, price=5.0, total=25.0),
       hasp=[dict(part="OTHER-NAME", qty=5, price=5.0, amount=25.0, ref=9681),
             dict(part="OTHER-NAME", qty=5, price=5.0, amount=-25.0, ref=9681)],
-      category=ct.CAT_H20_HONEYWELL_ACTION, match_type=ct.MATCH_PO_ONLY,
+      category=ct.CAT_H20_REVIEW_NEEDED, match_type=ct.MATCH_PO_ONLY,
       reason_contains=["fully returned/canceled"]),
     # Embedded fee NOT covered by the reference's lines -> review stays
     S("H20_TX_FEE_NOT_COVERED",
       tx=dict(qty=5, price=5.0, total=28.0),
       hasp=[dict(qty=5, price=5.0, amount=25.0, ref=9693),
             dict(part="", qty=0, price=0.0, amount=2.5, ref=9693)],
-      category=ct.CAT_H20_HONEYWELL_ACTION),
+      category=ct.CAT_H20_REVIEW_NEEDED),
     # Inconclusive HASP amount with NO open SAP quantities -> review stays
     S("H20_NO_SAP_SIGNAL",
       tx=dict(qty=5, price=5.0, total=25.0),
       hasp=[dict(qty=5, price=5.0, amount=30.0)],
       me2n=[dict(ordered=10, tbd=0, tbi=0)],
-      category=ct.CAT_H20_HONEYWELL_ACTION),
+      category=ct.CAT_H20_REVIEW_NEEDED),
     # NOVATED contract price with disagreeing invoice/HASP prices
     S("H20_NOVATED_PRICE_DISAGREES",
       tx=dict(qty=5, price=7.0, total=35.0),
       hasp=[dict(qty=5, price=5.0, amount=25.0)],
       contract="NOVATED",
-      category=ct.CAT_H20_HONEYWELL_ACTION,
+      category=ct.CAT_H20_REVIEW_NEEDED,
       reason_contains=["NOVATED"]),
     # PO-only fallback where the whole-PO amount does not tie out
     S("H20_PO_ONLY_AMOUNT_MISMATCH",
       tx=dict(qty=5, price=5.0, total=25.0),
       hasp=[dict(part="OTHER-NAME", qty=5, price=6.0, amount=30.0)],
-      category=ct.CAT_H20_HONEYWELL_ACTION, match_type=ct.MATCH_PO_ONLY),
+      category=ct.CAT_H20_REVIEW_NEEDED, match_type=ct.MATCH_PO_ONLY),
 ]
 
 # ---------------------------------------------------------------------------

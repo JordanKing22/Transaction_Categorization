@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Categorize BDSI transaction lines against HASP, SAP me2n, and contract pricing.
+"""Categorize client transaction lines against HASP, SAP me2n, and contract pricing.
 
 Pipeline overview (see process_workbook for the orchestration):
   1. Load + normalize the transaction sheet, HASP sheet, and the optional
@@ -92,7 +92,7 @@ CAT_H18_SUMMARY_PO = "H18 - Summary PO Needs to Move to Summary Accts"
 # H20: catch-all when no rule above applies confidently (manual review);
 #      also used when the contract price is text like NOVATED/RFQ and the
 #      invoice price does not agree with HASP
-CAT_H20_HONEYWELL_ACTION = "H20 - Honeywell Action Required"
+CAT_H20_REVIEW_NEEDED = "H20 - Review Needed"
 # H21: contract price above HASP price — vendor underbilled HASP-side
 #      (comment says whether the PO price is ready). An invoice price below
 #      the contract while HASP is AT the contract is H04, not ERS.
@@ -116,7 +116,7 @@ SUMMARY_CATEGORIES = [
     CAT_H18_SUMMARY_PO,
     CAT_H21_ERS_ADJUSTMENT,
     CAT_H22_CREDIT_NOTE,
-    CAT_H20_HONEYWELL_ACTION,
+    CAT_H20_REVIEW_NEEDED,
     "REVIEW_NEEDED",
 ]
 
@@ -678,7 +678,7 @@ def validate_po_from_excel_rule(raw_row: pd.Series) -> str:
 
 
 def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
-    """Load the BDSI transaction sheet and add normalized lookup columns.
+    """Load the client transaction sheet and add normalized lookup columns.
 
     Returns (normalized df, raw df, resolved sheet name).
 
@@ -693,7 +693,7 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
       PO Normalization Changed (bool),
       Duplicate PO Rows / Duplicate PO Combined Qty / Duplicate PO
       Combined Total (per-(PO_norm, Part_norm) sibling-row aggregates —
-      detect orders split across multiple BDSI rows).
+      detect orders split across multiple client rows).
     """
     if tx_sheet is None:
         # Skip the other known data sheets that may live in the same workbook.
@@ -737,7 +737,7 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
     out["PO Normalization Changed"] = out["PO Raw Text"] != out["PO_norm"]
 
     # Sibling-row aggregates per (PO_norm, Part_norm): the same order is
-    # sometimes split across multiple BDSI rows that together tie to one
+    # sometimes split across multiple client rows that together tie to one
     # HASP order. skipna=False so a NaN qty/total poisons the group sum and
     # the split-order exception in categorize_row never fires on partial
     # data (num_equal treats NaN as not-equal).
@@ -1724,7 +1724,7 @@ def enrich_with_contract_pricing(
     return merged
 
 # =============================================================================
-# CATEGORIZATION — the H-category decision tree (me2n + HASP + BDSI tx)
+# CATEGORIZATION — the H-category decision tree (me2n + HASP + client tx)
 # =============================================================================
 
 def all_core_fields_line_up(row: pd.Series, match: MatchResult) -> bool:
@@ -1850,17 +1850,17 @@ def paid_category_for_clearing(total, hasp_amount) -> Tuple[str, str]:
     negative amounts are returns, zero/short payments need review."""
     status = hasp_payment_status(total, hasp_amount)
     if status == "paid":
-        return CAT_H12_PAID_NOT_OFFSET, " HASP shows clearing/payment details, but BDSI did not offset."
+        return CAT_H12_PAID_NOT_OFFSET, " HASP shows clearing/payment details, but client did not offset."
     if status == "return":
         return CAT_H11_OVERPAYMENT, (
             " HASP shows a negative amount — a return/credit, not a payment — despite the clearing number."
         )
     if status == "short":
-        return CAT_H20_HONEYWELL_ACTION, (
+        return CAT_H20_REVIEW_NEEDED, (
             f" HASP shows a clearing number but the paid amount ({format_currency(to_num(hasp_amount))}) "
             "does not cover the invoice total; not confirmed paid."
         )
-    return CAT_H20_HONEYWELL_ACTION, (
+    return CAT_H20_REVIEW_NEEDED, (
         " HASP shows a clearing number but no positive paid amount; not confirmed paid."
     )
 
@@ -1886,7 +1886,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     Notable refinements:
       - Qty mismatch where HASP exceeds the invoice only via later receipt
         dates routes to paid/pending (aggregation artifact), not H05.
-      - Qty mismatch where sibling BDSI rows on the same PO/part jointly
+      - Qty mismatch where sibling client rows on the same PO/part jointly
         match the HASP qty and total (order split across invoices) routes
         to paid/pending, not H05.
       - ERS also fires when the HASP unit price agrees with the contract
@@ -1961,7 +1961,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     # whole shipment came back — review, never a payment label.
     # ------------------------
     if match.found and str(match.hasp_reversal_refs or "").strip():
-        return CAT_H20_HONEYWELL_ACTION, (
+        return CAT_H20_REVIEW_NEEDED, (
             f"Shipment under reference {format_id_list(match.hasp_reversal_refs)} was fully "
             "returned/canceled: reversal lines (positive qty, negative invoice amount) net "
             "its received quantity to zero."
@@ -1976,13 +1976,13 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     # date exceeds the invoice qty, the excess is a later shipment that got
     # aggregated into the same PO/part — treat the invoice as received and
     # route to the payment branches instead.
-    # EXCEPTION: when sibling BDSI rows on the same PO/part jointly account
+    # EXCEPTION: when sibling client rows on the same PO/part jointly account
     # for the HASP qty and total (order split across invoices), route to the
     # payment branches instead.
     # ------------------------
     if match.found and match.qty_match is False:
         # EXCEPTION (split order): the same order is sometimes split across
-        # multiple BDSI rows (same PO + part, different amounts) that tie to
+        # multiple client rows (same PO + part, different amounts) that tie to
         # one HASP order under one reference number. Each row alone fails the
         # qty comparison, but when the siblings' COMBINED qty and total match
         # the HASP group, the qty is split — not incorrect. PO+Part matches
@@ -1999,9 +1999,9 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
             # Route on the COMBINED total so short-payment detection runs
             # against the whole order.
             return route_paid_or_pending(
-                f"Invoice is one of {int(dup_rows)} BDSI rows on this PO/part; their combined qty "
+                f"Invoice is one of {int(dup_rows)} client rows on this PO/part; their combined qty "
                 f"({format_qty(dup_qty)}) and combined total ({format_currency(dup_total)}) match the "
-                "HASP order — the order was split across multiple BDSI invoices, qty is not incorrect.",
+                "HASP order — the order was split across multiple client invoices, qty is not incorrect.",
                 dup_total, match,
             )
         # EXCEPTION (late receipts): HASP exceeding the invoice qty only via
@@ -2016,7 +2016,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
                 total, match,
             )
         # Underdelivery, same-date over-receipt, or missing data
-        return CAT_H05_INCORRECT_QTY, "Qty does not line up between BDSI data and HASP/SAP."
+        return CAT_H05_INCORRECT_QTY, "Qty does not line up between client data and HASP/SAP."
 
     # ------------------------
     # H07 / H16 / H22 — SAP delivery & invoicing state.
@@ -2037,7 +2037,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         ):
             return (
                 CAT_H07_POD_REQUESTED,
-                "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty and open delivery (TBD) exists."
+                "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals client qty and open delivery (TBD) exists."
             )
 
         # H16 — goods receipt complete (TBD == 0) but SAP still expects an
@@ -2047,7 +2047,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         if not hasp_ok and tbd_is_zero and tbi_not_zero:
             return (
                 CAT_H16_INVOICE_REQUESTED,
-                "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty, GR complete (TBD=0), and 'Still to be invoiced' exists."
+                "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals client qty, GR complete (TBD=0), and 'Still to be invoiced' exists."
             )
 
         # H22 — line trashed: deletion indicator 'L' marks the SAP line as
@@ -2116,7 +2116,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
 
         # H21 — effective-price underbilling: the HASP unit-price field
         # agrees with the contract, but the HASP invoiced amount divided by
-        # qty is below the contract price — Honeywell is still set to
+        # qty is below the contract price — the buyer is still set to
         # underpay, so an ERS adjustment is due.
         if on_contract and effective_price_short(row.get("Qty"), row.get("HASP Invoice Amount"), contract_by_date):
             return CAT_H21_ERS_ADJUSTMENT, (
@@ -2182,7 +2182,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
                     normalize_like_hasp(inv_price_n, hasp_price_n), hasp_price_n, PRICE_TOL
                 )
                 if both_present and not scale_agrees:
-                    return CAT_H20_HONEYWELL_ACTION, (
+                    return CAT_H20_REVIEW_NEEDED, (
                         f"Latest contract price is '{contract_status_text}' (not a number); "
                         "invoice price does not agree with HASP — needs more review."
                     )
@@ -2202,7 +2202,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
 
         # No contract reference: use HASP as the price benchmark.
         # Invoice above HASP -> vendor overbilled (H04); HASP above invoice
-        # -> Honeywell would overpay vs the invoice (H11 additional review).
+        # -> the buyer would overpay vs the invoice (H11 additional review).
         if (match.price_match is False) and not on_contract:
             if num_gt(row.get("Unit Price"), hasp_price, PRICE_TOL):
                 return (
@@ -2220,14 +2220,14 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         # whether HASP already shows a clearing number.
         if all_core_fields_line_up(row, match):
             if has_clearing:
-                # H12 — paid per HASP, but BDSI never offset the payment.
+                # H12 — paid per HASP, but client never offset the payment.
                 # Only when HASP shows a real positive payment covering the
                 # invoice total; a clearing number over a missing/zero/short
                 # amount is not proof of payment.
                 cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
                 if cat == CAT_H12_PAID_NOT_OFFSET:
                     return cat, (
-                        "All information lines up and HASP shows clearing/payment details, but BDSI did not offset."
+                        "All information lines up and HASP shows clearing/payment details, but client did not offset."
                     )
                 return cat, suffix.strip()
             else:
@@ -2260,7 +2260,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
             return CAT_H16_INVOICE_REQUESTED, base_reason + (
                 " ME2N shows delivery complete but 'Still to be invoiced' open — invoice missing in SAP."
             )
-    return CAT_H20_HONEYWELL_ACTION, base_reason
+    return CAT_H20_REVIEW_NEEDED, base_reason
 
 # =============================================================================
 # OUTPUT COMMENT BUILDERS
@@ -2369,9 +2369,9 @@ def build_output_comment(category: str, row: pd.Series, reason: str = "") -> str
         )
     if category == CAT_H11_OVERPAYMENT:
         hasp_amt = to_num(row.get("HASP Invoice Amount"))
-        bdsi_negative = num_lt(row.get("Total Invoice"), 0, 0) or num_lt(row.get("AR Balance"), 0, 0)
-        # Negative on the HASP side (BDSI amounts fine): a vendor return.
-        if not bdsi_negative and num_lt(hasp_amt, 0, 0):
+        client_negative = num_lt(row.get("Total Invoice"), 0, 0) or num_lt(row.get("AR Balance"), 0, 0)
+        # Negative on the HASP side (client amounts fine): a vendor return.
+        if not client_negative and num_lt(hasp_amt, 0, 0):
             return (
                 f"{TODAY_MMDD}: RETURN. PO {po} HASP amount {format_currency(hasp_amt)} is negative — "
                 f"a return/credit, not a payment; do not treat as paid."
@@ -2692,7 +2692,7 @@ def process_workbook(input_file: str,
             # both sides means the input part is not among the PO's HASP
             # parts (PO+Part matches are equal by construction; a blank part
             # on either side is missing, not different).
-            "Part Number Mismatch (HASP vs BDSI)": bool(
+            "Part Number Mismatch (HASP vs Client)": bool(
                 match.match_type == MATCH_PO_ONLY
                 and str(row.get("Part_norm") or "").strip()
                 and match.hasp_distinct_part_count > 0

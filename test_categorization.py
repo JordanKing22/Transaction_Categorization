@@ -177,7 +177,7 @@ TX_ROWS = [
     dict(po="A100000033", invoice_no="RET1", part="RET-1", qty=5, price=5.0, total=25.0),
     dict(po="A100000034", invoice_no="RET2", part="RET-2", qty=5, price=5.0, total=25.0),
     dict(po="A100000035", invoice_no="QTY4", part="QTY-4", qty=10, price=5.0, total=50.0),
-    # Orders split across duplicate BDSI rows (same PO + part)
+    # Orders split across duplicate client rows (same PO + part)
     dict(po="A100000036", invoice_no="DUP1", part="DUP-1", qty=4, price=5.0, total=20.0),
     dict(po="A100000036", invoice_no="DUP2", part="DUP-1", qty=6, price=5.0, total=30.0),
     dict(po="A100000037", invoice_no="DUP3", part="DUP-2", qty=4, price=5.0, total=20.0),
@@ -304,12 +304,12 @@ HASP_ROWS = [
     # (20+20=40) falls short of the invoice total (50) -> not PAID
     dict(po="A100000035", part="QTY-4", qty=6, price=5.0, amount=20.0, receipt="2025-06-05", clearing=5100000403.0),
     dict(po="A100000035", part="QTY-4", qty=6, price=5.0, amount=20.0, receipt="2025-06-20"),
-    # DUP-1/DUP-2: ONE HASP order covering two BDSI rows (4+6=10, $20+$30=$50)
+    # DUP-1/DUP-2: ONE HASP order covering two client rows (4+6=10, $20+$30=$50)
     dict(po="A100000036", part="DUP-1", qty=10, price=5.0, amount=50.0),
     dict(po="A100000037", part="DUP-2", qty=10, price=5.0, amount=50.0, clearing=5100000404.0),
-    # DUP-3: combined BDSI qty (10) does not match HASP (12) -> stays H05
+    # DUP-3: combined client qty (10) does not match HASP (12) -> stays H05
     dict(po="A100000038", part="DUP-3", qty=12, price=5.0, amount=60.0),
-    # DUP-4: combined BDSI total ($55) does not match HASP ($50) -> stays H05
+    # DUP-4: combined client total ($55) does not match HASP ($50) -> stays H05
     dict(po="A100000039", part="DUP-4", qty=10, price=5.0, amount=50.0),
     # ERS-5: unit price equals contract (12.00) but amount/qty = 10.00
     dict(po="A100000040", part="ERS-5", qty=5, price=12.0, amount=50.0),
@@ -705,7 +705,7 @@ class CategorizationTests(unittest.TestCase):
         """Qty and price match but amounts disagree, no contract -> the H20
         catch-all is preserved for genuinely unresolved rows."""
         r = self.row("ACT2")
-        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertEqual(r["Category"], ct.CAT_H20_REVIEW_NEEDED)
 
     # ----- Non-numeric contract price (NOVATED / RFQ) -----
 
@@ -713,7 +713,7 @@ class CategorizationTests(unittest.TestCase):
         """Contract price reads 'NOVATED' and invoice price disagrees with
         HASP -> needs more review (H20) quoting the text."""
         r = self.row("NOV1")
-        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertEqual(r["Category"], ct.CAT_H20_REVIEW_NEEDED)
         self.assertIn("NOVATED", r["Reason"])
         self.assertIn("needs more review", r["Reason"])
         self.assertIn("NOVATED", r["Output Comment"])
@@ -809,7 +809,7 @@ class CategorizationTests(unittest.TestCase):
         actually paid -> review, never H12 (previously rendered 'paid $0.00')."""
         r = self.row("PAY2")
         self.assertNotEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
-        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertEqual(r["Category"], ct.CAT_H20_REVIEW_NEEDED)
         self.assertIn("not confirmed paid", r["Reason"])
         self.assertNotIn("PAID.", r["Output Comment"])
 
@@ -835,19 +835,19 @@ class CategorizationTests(unittest.TestCase):
         only $40.00 of the $50.00 invoice -> review, not H12."""
         r = self.row("QTY4")
         self.assertNotEqual(r["Category"], ct.CAT_H12_PAID_NOT_OFFSET)
-        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertEqual(r["Category"], ct.CAT_H20_REVIEW_NEEDED)
         self.assertIn("does not cover the invoice total", r["Reason"])
 
-    # ----- Orders split across duplicate BDSI rows -----
+    # ----- Orders split across duplicate client rows -----
 
     def test_split_order_rows_are_payment_pending(self):
-        """Two BDSI rows (qty 4 + 6) tie to ONE HASP order (10/$50 under one
+        """Two client rows (qty 4 + 6) tie to ONE HASP order (10/$50 under one
         reference): combined qty and total match -> H13 for both, not H05."""
         for inv in ("DUP1", "DUP2"):
             r = self.row(inv)
             self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING, inv)
-            self.assertIn("one of 2 BDSI rows", r["Reason"])
-            self.assertIn("split across multiple BDSI invoices", r["Reason"])
+            self.assertIn("one of 2 client rows", r["Reason"])
+            self.assertIn("split across multiple client invoices", r["Reason"])
 
     def test_split_order_rows_with_clearing_are_paid(self):
         """Same split shape with a clearing number on the HASP order -> H12."""
@@ -857,12 +857,12 @@ class CategorizationTests(unittest.TestCase):
             self.assertIn("PAID.", r["Output Comment"])
 
     def test_split_order_requires_combined_qty_match(self):
-        """Combined BDSI qty 10 vs HASP 12 -> still a genuine qty problem."""
+        """Combined client qty 10 vs HASP 12 -> still a genuine qty problem."""
         for inv in ("DUP5", "DUP6"):
             self.assertEqual(self.row(inv)["Category"], ct.CAT_H05_INCORRECT_QTY, inv)
 
     def test_split_order_requires_combined_amount_match(self):
-        """Combined BDSI total $55 vs HASP $50 -> stays H05; a qty-sum
+        """Combined client total $55 vs HASP $50 -> stays H05; a qty-sum
         coincidence alone must not flip the category."""
         for inv in ("DUP7", "DUP8"):
             self.assertEqual(self.row(inv)["Category"], ct.CAT_H05_INCORRECT_QTY, inv)
@@ -907,19 +907,19 @@ class CategorizationTests(unittest.TestCase):
         """Input part PM-1 vs HASP part PM-1X on the same PO -> flag set."""
         r = self.row("PM1")
         self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
-        self.assertTrue(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+        self.assertTrue(bool(r["Part Number Mismatch (HASP vs Client)"]))
 
     def test_part_mismatch_not_flagged_when_input_part_blank(self):
         """Blank input part is missing, not different -> no flag."""
         r = self.row("PM2")
         self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
-        self.assertFalse(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+        self.assertFalse(bool(r["Part Number Mismatch (HASP vs Client)"]))
 
     def test_no_flags_on_clean_po_part_match(self):
         """A normal PO+Part match raises no flag."""
         r = self.row("PAY1")
         self.assertFalse(bool(r["Multiple References Same GR Date"]))
-        self.assertFalse(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+        self.assertFalse(bool(r["Part Number Mismatch (HASP vs Client)"]))
         self.assertFalse(bool(r["Delivered Before Invoiced"]))
 
     # ----- Delivered before invoiced (exact qty + matching part only) -----
@@ -953,7 +953,7 @@ class CategorizationTests(unittest.TestCase):
 
     def test_po_only_with_matching_qty_and_amount_is_pending(self):
         """PO matched and qty/total tie out, material named differently, no
-        clearing number -> Payment Pending, not Honeywell Action."""
+        clearing number -> Payment Pending, not Review Needed."""
         r = self.row("PM1")
         self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
         self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
@@ -998,7 +998,7 @@ class CategorizationTests(unittest.TestCase):
         r = self.row("POR1")
         self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
         self.assertEqual(r["Category"], ct.CAT_H13_PAYMENT_PENDING)
-        self.assertTrue(bool(r["Part Number Mismatch (HASP vs BDSI)"]))
+        self.assertTrue(bool(r["Part Number Mismatch (HASP vs Client)"]))
         comment = r["Output Comment"]
         self.assertIn("9501", comment)
         self.assertNotIn("9502", comment)
@@ -1051,7 +1051,7 @@ class CategorizationTests(unittest.TestCase):
         """No open TBD/TBI on the material -> the row still needs manual
         review."""
         r = self.row("RTE3")
-        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertEqual(r["Category"], ct.CAT_H20_REVIEW_NEEDED)
 
     # ----- Transaction totals with embedded fees (qty x price != total) -----
 
@@ -1078,7 +1078,7 @@ class CategorizationTests(unittest.TestCase):
         """Reference lines sum to 27.50 but the invoice asks 28.00 -> no
         expansion, the amount genuinely does not tie out -> review."""
         r = self.row("FEE3")
-        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertEqual(r["Category"], ct.CAT_H20_REVIEW_NEEDED)
 
     def test_tx_fee_with_price_disagreement_is_incorrect_price(self):
         """The fee acceptance requires the unit price to line up: invoice
@@ -1093,7 +1093,7 @@ class CategorizationTests(unittest.TestCase):
         reference nets the received qty to zero -> H20 with the reversal
         explained, never paid/pending."""
         r = self.row("REV1")
-        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertEqual(r["Category"], ct.CAT_H20_REVIEW_NEEDED)
         self.assertIn("fully returned/canceled", r["Reason"])
         self.assertIn("9701", r["Output Comment"])
         self.assertNotIn("PAID", r["Output Comment"])
@@ -1118,7 +1118,7 @@ class CategorizationTests(unittest.TestCase):
         """PO-only match whose only reference was fully returned -> H20."""
         r = self.row("REV4")
         self.assertEqual(r["Match Type"], ct.MATCH_PO_ONLY)
-        self.assertEqual(r["Category"], ct.CAT_H20_HONEYWELL_ACTION)
+        self.assertEqual(r["Category"], ct.CAT_H20_REVIEW_NEEDED)
         self.assertIn("fully returned/canceled", r["Reason"])
 
     def test_po_only_reversal_netted_by_reshipment_is_ok(self):

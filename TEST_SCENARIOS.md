@@ -39,7 +39,7 @@ Run with:
   `PO_ONLY_FALLBACK` (PO matched, material named differently),
   `NO_PO_MATCH` (PO absent from HASP).
 - Flag columns: `Multiple References Same GR Date`, `Part Number Mismatch
-  (HASP vs BDSI)`, `Delivered Before Invoiced`.
+  (HASP vs Client)`, `Delivered Before Invoiced`.
 - *comment has / omits* pins the references and amounts quoted in the Output
   Comment — in subset matches, only the matched lines' references may appear.
 
@@ -72,10 +72,10 @@ Run with:
 
 | Scenario | Transaction | HASP lines | me2n lines | Contract | Expected output |
 |---|---|---|---|---|---|
-| `PEND_PO_ONLY_PART_DIFF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = True |
-| `PAID_PO_ONLY_PART_DIFF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, cleared | — | — | **H12 – Paid, Not Offset**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = True |
-| `PEND_PO_ONLY_BLANK_PART` | qty 5 @ 5.0 = 25.0; blank part | qty 5 @ 5.0 amt 25.0, part NAMED-PART | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = False |
-| `PEND_PO_ONLY_SINGLE_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9601<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9602, rcpt 2025-07-20 | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs BDSI) = True; comment has `9601`; comment omits `9602`, `UNKNOWN DATE` |
+| `PEND_PO_ONLY_PART_DIFF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs Client) = True |
+| `PAID_PO_ONLY_PART_DIFF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, cleared | — | — | **H12 – Paid, Not Offset**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs Client) = True |
+| `PEND_PO_ONLY_BLANK_PART` | qty 5 @ 5.0 = 25.0; blank part | qty 5 @ 5.0 amt 25.0, part NAMED-PART | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs Client) = False |
+| `PEND_PO_ONLY_SINGLE_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9601<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9602, rcpt 2025-07-20 | — | — | **H13 - Payment Pending**; match `PO_ONLY_FALLBACK`; Part Number Mismatch (HASP vs Client) = True; comment has `9601`; comment omits `9602`, `UNKNOWN DATE` |
 | `PAID_PO_ONLY_SINGLE_REF` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9611, cleared<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9612, rcpt 2025-07-20, cleared | — | — | **H12 – Paid, Not Offset**; match `PO_ONLY_FALLBACK`; comment has `9611`; comment omits `9612` |
 | `PEND_MULTI_EST_DATES` | qty 5 @ 5.0 = 25.0 | qty 2 @ 5.0 amt 10.0, est 2025-07-15<br>qty 3 @ 5.0 amt 15.0, est 2025-07-20 | — | — | **H13 - Payment Pending**; comment has `07/15/25 & 07/20/25`; comment omits `UNKNOWN DATE` |
 | `PEND_REVERSAL_RESHIPPED` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, ref 9651<br>qty 5 @ 5.0 amt -25.0, ref 9651<br>qty 5 @ 5.0 amt 25.0, ref 9651 | — | — | **H13 - Payment Pending** |
@@ -92,8 +92,8 @@ Run with:
 | `PEND_MULTI_REF_AGG` | qty 9 @ 5.0 = 45.0 | qty 3 @ 5.0 amt 15.0, ref 9111<br>qty 3 @ 5.0 amt 15.0, ref 9112<br>qty 3 @ 5.0 amt 15.0, ref 9113 | — | — | **H13 - Payment Pending**; comment has `9111`, `9112`, `9113` |
 | `PEND_LATE_SHIPMENT_EXCESS` | qty 10 @ 5.0 = 50.0 | qty 7 @ 5.0 amt 35.0, ref 9121<br>qty 7 @ 5.0 amt 35.0, ref 9122, rcpt 2025-07-20 | — | — | **H13 - Payment Pending** |
 | `PAID_LATE_SHIPMENT_EXCESS` | qty 10 @ 5.0 = 50.0 | qty 7 @ 5.0 amt 35.0, ref 9123, cleared<br>qty 7 @ 5.0 amt 35.0, ref 9124, rcpt 2025-07-20, cleared | — | — | **H12 – Paid, Not Offset** |
-| `PEND_SPLIT_BDSI_ORDER` | qty 4 @ 5.0 = 20.0 (+1 sibling BDSI row) | qty 10 @ 5.0 amt 50.0 | — | — | **H13 - Payment Pending**; reason has `one of 2 BDSI rows` |
-| `PAID_SPLIT_BDSI_ORDER` | qty 4 @ 5.0 = 20.0 (+1 sibling BDSI row) | qty 10 @ 5.0 amt 50.0, cleared | — | — | **H12 – Paid, Not Offset** |
+| `PEND_SPLIT_client_ORDER` | qty 4 @ 5.0 = 20.0 (+1 sibling client row) | qty 10 @ 5.0 amt 50.0 | — | — | **H13 - Payment Pending**; reason has `one of 2 client rows` |
+| `PAID_SPLIT_client_ORDER` | qty 4 @ 5.0 = 20.0 (+1 sibling client row) | qty 10 @ 5.0 amt 50.0, cleared | — | — | **H12 – Paid, Not Offset** |
 
 ## H05 — Incorrect Quantity
 
@@ -106,7 +106,7 @@ Run with:
 | `QTY_OVER_SAME_DATE` | qty 10 @ 5.0 = 50.0 | qty 12 @ 5.0 amt 60.0 | — | — | **H05 - Incorrect Quantity** |
 | `QTY_OVER_SAME_DATE_SMALL` | qty 6 @ 5.0 = 30.0 | qty 9 @ 5.0 amt 45.0 | — | — | **H05 - Incorrect Quantity** |
 | `QTY_GROUP_SHORT` | qty 9 @ 5.0 = 45.0 | qty 3 @ 5.0 amt 15.0, ref 9201<br>qty 3 @ 5.0 amt 15.0, ref 9202 | — | — | **H05 - Incorrect Quantity** |
-| `QTY_SPLIT_COMBINED_MISMATCH` | qty 4 @ 5.0 = 20.0 (+1 sibling BDSI row) | qty 12 @ 5.0 amt 60.0 | — | — | **H05 - Incorrect Quantity** |
+| `QTY_SPLIT_COMBINED_MISMATCH` | qty 4 @ 5.0 = 20.0 (+1 sibling client row) | qty 12 @ 5.0 amt 60.0 | — | — | **H05 - Incorrect Quantity** |
 | `QTY_NOTHING_RECEIVED` | qty 5 @ 5.0 = 25.0 | qty 0 @ 5.0 amt 0.0 | — | — | **H05 - Incorrect Quantity** |
 | `QTY_PO_ONLY_NO_REF_MATCH` | qty 5 @ 5.0 = 25.0 | qty 3 @ 5.0 amt 15.0, part OTHER-NAME, ref 9621<br>qty 8 @ 5.0 amt 40.0, part OTHER-NAME, ref 9622, rcpt 2025-07-20 | — | — | **H05 - Incorrect Quantity**; match `PO_ONLY_FALLBACK` |
 | `QTY_EARLY_NO_EXACT` | qty 9 @ 5.0 = 45.0 | qty 4 @ 5.0 amt 20.0, rcpt 2025-05-10<br>qty 3 @ 5.0 amt 15.0 | — | — | **H05 - Incorrect Quantity**; Delivered Before Invoiced = False |
@@ -191,21 +191,21 @@ Run with:
 | `SUM_BLANKET_NO_HASP` | qty 5 @ 5.0 = 25.0 | — | ordered 0, TBD 0, blank material<br>ordered 0, TBD 0, blank material<br>ordered 0, TBD 0, blank material | — | **H18 - Summary PO Needs to Move to Summary Accts** |
 | `SUM_BLANKET_WITH_HASP` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0 | ordered 0, TBD 0, blank material<br>ordered 0, TBD 0, blank material<br>ordered 0, TBD 0, blank material | — | **H18 - Summary PO Needs to Move to Summary Accts** |
 
-## H20 — Honeywell Action (manual review)
+## H20 — Review Needed (manual review)
 
 | Scenario | Transaction | HASP lines | me2n lines | Contract | Expected output |
 |---|---|---|---|---|---|
-| `H20_HASP_AMOUNT_MISSING_NO_CLEARING` | qty 5 @ 10.0 = 50.0 | qty 5 @ 10.0 amt None | — | — | **H20 - Honeywell Action Required** |
-| `H20_CLEARING_ZERO_AMOUNT` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt None, cleared | — | — | **H20 - Honeywell Action Required**; comment omits `PAID.`; reason has `not confirmed paid` |
-| `H20_CLEARING_SHORT_PAYMENT` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 40.0, cleared | — | — | **H20 - Honeywell Action Required**; reason has `does not cover the invoice total` |
-| `H20_AMOUNT_OVER_WITH_CLEARING` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 60.0, cleared | — | — | **H20 - Honeywell Action Required** |
-| `H20_AMOUNT_MISMATCH_NO_CLEARING` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 60.0 | — | — | **H20 - Honeywell Action Required** |
-| `H20_REVERSAL_FULLY_RETURNED` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, ref 9671<br>qty 5 @ 5.0 amt -25.0, ref 9671 | — | — | **H20 - Honeywell Action Required**; comment has `9671`; reason has `fully returned/canceled` |
-| `H20_REVERSAL_PO_ONLY` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9681<br>qty 5 @ 5.0 amt -25.0, part OTHER-NAME, ref 9681 | — | — | **H20 - Honeywell Action Required**; match `PO_ONLY_FALLBACK`; reason has `fully returned/canceled` |
-| `H20_TX_FEE_NOT_COVERED` | qty 5 @ 5.0 = 28.0 | qty 5 @ 5.0 amt 25.0, ref 9693<br>qty 0 @ 0.0 amt 2.5, blank part, ref 9693 | — | — | **H20 - Honeywell Action Required** |
-| `H20_NO_SAP_SIGNAL` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 30.0 | ordered 10, TBD 0 | — | **H20 - Honeywell Action Required** |
-| `H20_NOVATED_PRICE_DISAGREES` | qty 5 @ 7.0 = 35.0 | qty 5 @ 5.0 amt 25.0 | — | NOVATED | **H20 - Honeywell Action Required**; reason has `NOVATED` |
-| `H20_PO_ONLY_AMOUNT_MISMATCH` | qty 5 @ 5.0 = 25.0 | qty 5 @ 6.0 amt 30.0, part OTHER-NAME | — | — | **H20 - Honeywell Action Required**; match `PO_ONLY_FALLBACK` |
+| `H20_HASP_AMOUNT_MISSING_NO_CLEARING` | qty 5 @ 10.0 = 50.0 | qty 5 @ 10.0 amt None | — | — | **H20 - Review Needed** |
+| `H20_CLEARING_ZERO_AMOUNT` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt None, cleared | — | — | **H20 - Review Needed**; comment omits `PAID.`; reason has `not confirmed paid` |
+| `H20_CLEARING_SHORT_PAYMENT` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 40.0, cleared | — | — | **H20 - Review Needed**; reason has `does not cover the invoice total` |
+| `H20_AMOUNT_OVER_WITH_CLEARING` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 60.0, cleared | — | — | **H20 - Review Needed** |
+| `H20_AMOUNT_MISMATCH_NO_CLEARING` | qty 10 @ 5.0 = 50.0 | qty 10 @ 5.0 amt 60.0 | — | — | **H20 - Review Needed** |
+| `H20_REVERSAL_FULLY_RETURNED` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, ref 9671<br>qty 5 @ 5.0 amt -25.0, ref 9671 | — | — | **H20 - Review Needed**; comment has `9671`; reason has `fully returned/canceled` |
+| `H20_REVERSAL_PO_ONLY` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 25.0, part OTHER-NAME, ref 9681<br>qty 5 @ 5.0 amt -25.0, part OTHER-NAME, ref 9681 | — | — | **H20 - Review Needed**; match `PO_ONLY_FALLBACK`; reason has `fully returned/canceled` |
+| `H20_TX_FEE_NOT_COVERED` | qty 5 @ 5.0 = 28.0 | qty 5 @ 5.0 amt 25.0, ref 9693<br>qty 0 @ 0.0 amt 2.5, blank part, ref 9693 | — | — | **H20 - Review Needed** |
+| `H20_NO_SAP_SIGNAL` | qty 5 @ 5.0 = 25.0 | qty 5 @ 5.0 amt 30.0 | ordered 10, TBD 0 | — | **H20 - Review Needed** |
+| `H20_NOVATED_PRICE_DISAGREES` | qty 5 @ 7.0 = 35.0 | qty 5 @ 5.0 amt 25.0 | — | NOVATED | **H20 - Review Needed**; reason has `NOVATED` |
+| `H20_PO_ONLY_AMOUNT_MISMATCH` | qty 5 @ 5.0 = 25.0 | qty 5 @ 6.0 amt 30.0, part OTHER-NAME | — | — | **H20 - Review Needed**; match `PO_ONLY_FALLBACK` |
 
 ## Flag columns — multi-reference GR dates / delivered before invoiced
 
