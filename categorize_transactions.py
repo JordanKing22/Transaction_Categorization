@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Categorize BDSI transaction lines against HASP, SAP me2n, and contract pricing.
+"""Categorize client transaction lines against HASP, SAP me2n, and contract pricing.
 
 Pipeline overview (see process_workbook for the orchestration):
   1. Load + normalize the transaction sheet, HASP sheet, and the optional
@@ -74,12 +74,14 @@ CAT_H05_INCORRECT_QTY = "H05 - Incorrect Quantity"
 CAT_H06_PO_ISSUE = "H06 - PO Issue"
 # H07: SAP ordered qty equals invoice qty but delivery is still open (TBD != 0)
 CAT_H07_POD_REQUESTED = "H07 - POD Requested"
-# H11 (Review): negative invoice total or AR balance (credit memo suspected)
+# H11 (Review): negative invoice total or AR balance (credit memo suspected),
+#      or a negative HASP amount on the matched lines (vendor return/credit)
 CAT_H11_OVERPAYMENT = "H11 – Overpayment Requires Review"
 # H11 (Additional): HASP unit price exceeds the contract price (or the
 #      invoice price when no contract is on file)
 CAT_H11_OVERPAYMENT_ADDL = "H11 – Overpayment Requires Additional Review"
-# H12: everything lines up AND HASP shows a clearing number (paid, not offset)
+# H12: everything lines up AND HASP shows a clearing number backed by a real
+#      positive paid amount covering the invoice total (paid, not offset)
 CAT_H12_PAID_NOT_OFFSET = "H12 – Paid, Not Offset"
 # H13: everything lines up but no clearing number yet (awaiting payment)
 CAT_H13_PAYMENT_PENDING = "H13 - Payment Pending"
@@ -90,9 +92,10 @@ CAT_H18_SUMMARY_PO = "H18 - Summary PO Needs to Move to Summary Accts"
 # H20: catch-all when no rule above applies confidently (manual review);
 #      also used when the contract price is text like NOVATED/RFQ and the
 #      invoice price does not agree with HASP
-CAT_H20_HONEYWELL_ACTION = "H20 - Honeywell Action Required"
-# H21: contract price above HASP price, or invoice price below contract
-#      (vendor underbilled; comment says whether the PO price is ready).
+CAT_H20_REVIEW_NEEDED = "H20 - Review Needed"
+# H21: contract price above HASP price — vendor underbilled HASP-side
+#      (comment says whether the PO price is ready). An invoice price below
+#      the contract while HASP is AT the contract is H04, not ERS.
 #      NOT applied when the PO net price matches the contract AND HASP
 #      billing is consistent with the contract (scale/format artifact).
 CAT_H21_ERS_ADJUSTMENT = "H21 - ERS Adjustment"
@@ -113,7 +116,7 @@ SUMMARY_CATEGORIES = [
     CAT_H18_SUMMARY_PO,
     CAT_H21_ERS_ADJUSTMENT,
     CAT_H22_CREDIT_NOTE,
-    CAT_H20_HONEYWELL_ACTION,
+    CAT_H20_REVIEW_NEEDED,
     "REVIEW_NEEDED",
 ]
 
@@ -158,6 +161,30 @@ CONTRACT_COLUMNS = {
     "Contract Price 2023": "G",
 }
 
+# me2n columns are picked by (case-insensitive) header NAME rather than
+# position, with partial-name fallback, since SAP export layouts vary.
+# {output column name: source header name}
+ME2N_COLUMNS = {
+    "Purchasing Document": "Purchasing Document",
+    "POH": "PO history/release documentation",
+    "Document Date": "Document Date",
+    "Item": "Item",
+    "Material": "Material",
+    "Short Text": "Short Text",
+    "Order Quantity": "Order Quantity",
+    "Still to be delivered (qty)": "Still to be delivered (qty)",
+    "Still to be invoiced (qty)": "Still to be invoiced (qty)",
+    "Still to be invoiced (val.)": "Still to be invoiced (val.)",
+    "Deletion Indicator": "Deletion Indicator",
+    "Item Category": "Item Category",
+    "Release indicator": "Release indicator",
+    "Release Strategy": "Release Strategy",
+    "Net price": "Net price",
+    "Currency": "Currency",
+    "Price Unit": "Price Unit",
+    "Delivery Date": "Delivery Date",
+}
+
 # Invoice-date windows used to pick the contract price year (checked in order).
 CONTRACT_PRICE_WINDOWS = [
     ("Contract Price 2025", pd.Timestamp("2025-04-15"), pd.Timestamp("2026-03-31")),
@@ -191,6 +218,9 @@ class MatchResult:
     # Per-reference summed amounts aligned 1:1 with hasp_reference_numbers,
     # '' when the matched lines don't warrant a split (see payments_by_reference).
     hasp_payment_amounts: str = ""
+    # References (among the matched shipment's) that carry a reversal line:
+    # positive qty with a negative invoice amount = shipment returned/canceled.
+    hasp_reversal_refs: str = ""
     hasp_paid_dates: str = ""
     hasp_est_payment_dates: str = ""
     hasp_clearing_numbers: str = ""
@@ -205,6 +235,9 @@ class MatchResult:
     # distinguishes genuine same-date over-receipt from later shipments
     # aggregated into the same PO/part group.
     hasp_max_same_date_qty: Optional[float] = None
+    # True when the matched lines bill two or more distinct reference
+    # numbers against a single goods-receipt date.
+    hasp_multi_ref_same_gr_date: bool = False
 
 # =============================================================================
 # TEXT / NUMBER NORMALIZATION HELPERS
@@ -244,13 +277,15 @@ def norm_po(value) -> str:
     s = s[:10]
     return re.sub(r"[-/\s]", "", s)
 
-def norm_uom(value) -> str:
-    return norm_text(value)
-
 def strip_excel_float_suffix(text: str) -> str:
     """Remove a trailing '.0' (or '.00', ...) that Excel adds when an ID
     column is stored as a float, e.g. '5100123456.0' -> '5100123456'."""
     return re.sub(r"\.0+$", "", text)
+
+def norm_id(value) -> str:
+    """norm_text minus the Excel '.0' float artifact — shared normalization
+    for identifier columns (PO, clearing number, invoice number)."""
+    return strip_excel_float_suffix(norm_text(value))
 
 def to_num(value) -> float:
     """Coerce a cell to float. Handles commas and accounting-style
@@ -271,6 +306,17 @@ def num_equal(a, b, tol: float) -> bool:
     if pd.isna(a) or pd.isna(b):
         return False
     return abs(float(a) - float(b)) <= tol
+
+def num_gt(a, b, tol: float) -> bool:
+    """NaN-safe: True when a exceeds b by more than tol (NaN -> False)."""
+    a, b = to_num(a), to_num(b)
+    if pd.isna(a) or pd.isna(b):
+        return False
+    return (a - b) > tol
+
+def num_lt(a, b, tol: float) -> bool:
+    """NaN-safe: True when a falls below b by more than tol (NaN -> False)."""
+    return num_gt(b, a, tol)
 
 def parse_dates(series: pd.Series) -> pd.Series:
     return pd.to_datetime(series, errors="coerce")
@@ -303,7 +349,7 @@ def join_unique_text(values) -> str:
         unique.append(s)
     return " & ".join(unique)
 
-def payments_by_reference(refs, amounts) -> Tuple[str, str]:
+def payments_by_reference(refs, amounts, qtys=None) -> Tuple[str, str]:
     """Aggregate matched HASP payment lines per reference number.
 
     refs and amounts are equal-length iterables taken from the same lines.
@@ -312,32 +358,108 @@ def payments_by_reference(refs, amounts) -> Tuple[str, str]:
     '5100123456' collapse into one reference; amounts are summed within each
     reference bucket (NaN amounts count as 0), first-seen order preserved.
 
+    qtys: optional equal-length quantity iterable from the same lines. When
+    given, a reference whose lines contribute no quantity is not part of the
+    shipment being invoiced (a fee/adjustment/other-invoice line) and is
+    excluded — unless no reference carries quantity at all, in which case all
+    are kept. Blank-reference lines without quantity are likewise ignored.
+
     Returns (refs_text, amounts_text), both ' & '-joined:
       - refs_text: the distinct non-blank normalized references.
       - amounts_text: one summed amount per reference, aligned 1:1 with
         refs_text — or '' when a per-reference split is not warranted
         (fewer than two distinct references, or blank-reference lines mixed
         in, which would misalign amounts against the displayed references).
-        Callers fall back to the single summed total when it is ''.
+        Callers fall back to the single summed total when it is '', so when
+        the quantity filter excluded a reference the split is kept even for
+        a single survivor (the summed total would re-include the excluded
+        amounts).
     """
     keys = []
     sums = {}
+    qty_sums = {}
     has_blank_ref = False
-    for r, a in zip(refs, amounts):
+    qty_list = None if qtys is None else [to_num(q) for q in qtys]
+    for i, (r, a) in enumerate(zip(refs, amounts)):
+        q = qty_list[i] if qty_list is not None else np.nan
         key = "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
         if not key:
-            has_blank_ref = True
+            if qty_list is None or (not pd.isna(q) and abs(q) > QTY_TOL):
+                has_blank_ref = True
             continue
         if key not in sums:
             keys.append(key)
             sums[key] = 0.0
+            qty_sums[key] = 0.0
         amt = to_num(a)
         if not pd.isna(amt):
             sums[key] += amt
+        if not pd.isna(q):
+            qty_sums[key] += q
+    dropped = False
+    if qty_list is not None:
+        carrying = [k for k in keys if abs(qty_sums[k]) > QTY_TOL]
+        if carrying and len(carrying) < len(keys):
+            keys = carrying
+            dropped = True
     refs_text = " & ".join(keys)
-    if len(keys) < 2 or has_blank_ref:
+    if has_blank_ref or (len(keys) < 2 and not dropped):
         return refs_text, ""
     return refs_text, " & ".join(str(sums[k]) for k in keys)
+
+def fully_returned_references(refs, qtys, amounts, restrict_to=None) -> str:
+    """References whose shipment was FULLY returned/canceled.
+
+    A line with a positive quantity but a negative invoice amount is a
+    reversal: its quantity deducts from the reference's running received
+    quantity instead of adding. A reference is fully returned when it has at
+    least one reversal line and its netted quantity is ~zero — partial
+    returns simply net and flow through the normal rules.
+
+    refs/qtys/amounts are equal-length iterables from the same lines.
+    restrict_to (a set of normalized reference keys) limits the result to the
+    matched shipment's references; None considers every reference.
+    Returns the ' & '-joined normalized references, '' when none."""
+    net_qty: Dict[str, float] = {}
+    has_reversal: Dict[str, bool] = {}
+    order = []
+    for r, q, a in zip(refs, qtys, amounts):
+        key = "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+        if not key or (restrict_to is not None and key not in restrict_to):
+            continue
+        qn, an = to_num(q), to_num(a)
+        if pd.isna(qn):
+            continue
+        reversal = qn > QTY_TOL and (not pd.isna(an)) and an < -AMOUNT_TOL
+        if key not in net_qty:
+            net_qty[key] = 0.0
+            has_reversal[key] = False
+            order.append(key)
+        net_qty[key] += -qn if reversal else qn
+        has_reversal[key] = has_reversal[key] or reversal
+    return " & ".join(
+        k for k in order if has_reversal[k] and abs(net_qty[k]) <= QTY_TOL
+    )
+
+
+def multiple_refs_same_gr_date(receipt_dates, refs) -> bool:
+    """True when any single goods-receipt date among the lines carries two or
+    more distinct non-blank reference numbers (undated lines form one
+    bucket). Reference keys are normalized like payments_by_reference."""
+    refs_by_date: Dict[Any, set] = {}
+    for d, r in zip(receipt_dates, refs):
+        key = "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+        if not key:
+            continue
+        refs_by_date.setdefault(pd.to_datetime(d, errors="coerce"), set()).add(key)
+    return any(len(ks) >= 2 for ks in refs_by_date.values())
+
+def first_nonna(values):
+    """First non-NaN value, else NaN (group-aggregation helper)."""
+    for v in values:
+        if not pd.isna(v):
+            return v
+    return np.nan
 
 def first_nonblank_norm_text(values) -> str:
     """First value that is non-blank after norm_text, else ''. Deterministic
@@ -383,7 +505,7 @@ def invoice_match_key(value) -> str:
     """Cross-source invoice match key: drop the Excel '.0' float artifact
     first (so a numeric '12345.0' becomes '12345', not '123450'), then keep
     only A-Z0-9 so 'INV-001', 'inv 001', and 'INV001' all agree."""
-    return norm_invoice_key(strip_excel_float_suffix(norm_text(value)))
+    return norm_invoice_key(norm_id(value))
 
 def is_trueish(value) -> bool:
     if pd.isna(value):
@@ -409,38 +531,22 @@ def format_currency_list(value):
       - or a string with amounts separated by '&', ',', ';', or '+' (with/without $ and commas).
     """
     def _parse_one(x):
-        # normalize and safely convert to float
-        if pd.isna(x) or str(x).strip() == "":
+        if pd.isna(x):
             return None
-        s = str(x).strip().replace(",", "")
-        if s.startswith("$"):
-            s = s[1:]
-        try:
-            return float(s)
-        except Exception:
-            return None
+        n = to_num(str(x).strip().removeprefix("$"))
+        return None if pd.isna(n) else n
 
-    items = []
     if isinstance(value, (list, tuple, pd.Series)):
-        for v in value:
-            n = _parse_one(v)
-            if n is not None:
-                items.append(n)
+        values = value
     elif isinstance(value, str):
         # split strings like "1000 & 250.5 & 49.99"
-        parts = re.split(r"\s*(?:&|,|;|\+)\s*", value.strip())
-        for p in parts:
-            n = _parse_one(p)
-            if n is not None:
-                items.append(n)
+        values = re.split(r"\s*(?:&|,|;|\+)\s*", value.strip())
     else:
-        n = _parse_one(value)
-        if n is not None:
-            items.append(n)
+        values = [value]
 
+    items = [n for n in map(_parse_one, values) if n is not None]
     if not items:
         return "$0.00"
-
     return " & ".join(format_currency(n) for n in items)
 
 
@@ -502,28 +608,26 @@ def pick_line_closest_to_invoice(df: pd.DataFrame, inv_dt) -> pd.DataFrame:
     date, within tolerance. Fallbacks: earliest receipt after invoice; else
     first row. Returns a one-row DataFrame.
     """
-    if df.empty or "Receipt Date" not in df.columns:
-        return df.iloc[[0]] if not df.empty else df
+    if df.empty:
+        return df
 
-    offsets = df["Receipt Date"].apply(lambda x: days_after_invoice(x, inv_dt))
+    receipt_dt = (
+        df["_receipt_dt"] if "_receipt_dt" in df.columns
+        else pd.to_datetime(df["Receipt Date"], errors="coerce")
+    )
+    inv_dt_parsed = pd.to_datetime(inv_dt, errors="coerce")
+    if pd.isna(inv_dt_parsed):
+        return df.iloc[[0]]
+    offsets = (receipt_dt - inv_dt_parsed).dt.days.astype("float")
 
-    # Prefer rows within tolerance, closest offset to 0
-    mask_ok = df["Receipt Date"].apply(lambda x: receipt_date_ok(x, inv_dt))
-    if mask_ok.any():
-        sub = df[mask_ok].copy()
-        sub["__offset__"] = sub["Receipt Date"].apply(lambda x: days_after_invoice(x, inv_dt))
-        chosen_idx = sub["__offset__"].abs().idxmin()
-        return sub.loc[[chosen_idx]].drop(columns=["__offset__"])
-
-    # Fallback: earliest receipt after invoice (offset >= 0)
-    after_mask = offsets.apply(lambda x: (x is not None) and (x >= 0))
-    if after_mask.any():
-        sub = df[after_mask].copy()
-        sub["__offset__"] = sub["Receipt Date"].apply(lambda x: days_after_invoice(x, inv_dt))
-        chosen_idx = sub["__offset__"].idxmin()
-        return sub.loc[[chosen_idx]].drop(columns=["__offset__"])
-
-    # Final fallback: first row
+    # Prefer rows within tolerance (closest offset to 0); else the earliest
+    # receipt after the invoice; else the first row.
+    within_tol = offsets.between(0, DATE_MATCH_TOL_DAYS)
+    if within_tol.any():
+        return df.loc[[offsets[within_tol].idxmin()]]
+    after = offsets >= 0
+    if after.any():
+        return df.loc[[offsets[after].idxmin()]]
     return df.iloc[[0]]
 
 # =============================================================================
@@ -570,19 +674,11 @@ def validate_po_from_excel_rule(raw_row: pd.Series) -> str:
         return ""
     po_value = raw_row.iloc[col_letter_to_index(TX_COLUMNS["PO"])]
     po = norm_text(po_value)  # lightweight normalization; full normalization later
-    if len(po) != 10:
-        return "Invalid"
-    first_char = po[:1]
-    remaining = po[1:10]
-    if not remaining.isdigit():
-        return "Invalid"
-    if first_char == "A" or first_char.isdigit():
-        return "Valid"
-    return "Invalid"
+    return "Valid" if re.fullmatch(r"[A0-9]\d{9}", po) else "Invalid"
 
 
 def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
-    """Load the BDSI transaction sheet and add normalized lookup columns.
+    """Load the client transaction sheet and add normalized lookup columns.
 
     Returns (normalized df, raw df, resolved sheet name).
 
@@ -594,7 +690,10 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
       separators stripped — used for SAP lookups), Part_norm,
       Part_raw_text, UOM_norm, InvoiceNo_norm, InvoiceKey_norm
       (invoice_match_key — used for FBL1N lookups),
-      PO Normalization Changed (bool).
+      PO Normalization Changed (bool),
+      Duplicate PO Rows / Duplicate PO Combined Qty / Duplicate PO
+      Combined Total (per-(PO_norm, Part_norm) sibling-row aggregates —
+      detect orders split across multiple client rows).
     """
     if tx_sheet is None:
         # Skip the other known data sheets that may live in the same workbook.
@@ -625,17 +724,32 @@ def load_transaction_sheet(xl: pd.ExcelFile, tx_sheet: Optional[str]) -> Tuple[p
 
     # Two PO normalizations: full text minus Excel '.0' artifact, and the
     # stricter left-10 form used for SAP lookups.
-    out["PO_norm"] = out["PO"].map(lambda x: strip_excel_float_suffix(norm_text(x)))
+    out["PO_norm"] = out["PO"].map(norm_id)
     out["PO_norm10"] = out["PO"].map(norm_po)
 
     out["Part_norm"] = out["Part Number"].map(norm_part)
     out["Part_raw_text"] = out["Part Number"].map(norm_text)
 
-    out["UOM_norm"] = out["UOM"].map(norm_uom)
+    out["UOM_norm"] = out["UOM"].map(norm_text)
     out["InvoiceNo_norm"] = out["Invoice No"].map(norm_text)
     out["InvoiceKey_norm"] = out["Invoice No"].map(invoice_match_key)
 
     out["PO Normalization Changed"] = out["PO Raw Text"] != out["PO_norm"]
+
+    # Sibling-row aggregates per (PO_norm, Part_norm): the same order is
+    # sometimes split across multiple client rows that together tie to one
+    # HASP order. skipna=False so a NaN qty/total poisons the group sum and
+    # the split-order exception in categorize_row never fires on partial
+    # data (num_equal treats NaN as not-equal).
+    grp = out.groupby(["PO_norm", "Part_norm"], sort=False)
+    out["Duplicate PO Rows"] = grp["Qty"].transform("size")
+    out["Duplicate PO Combined Qty"] = grp["Qty"].transform(lambda s: s.sum(skipna=False))
+    out["Duplicate PO Combined Total"] = grp["Total Invoice"].transform(lambda s: s.sum(skipna=False))
+    # Blank keys would cluster unrelated rows into one bogus group.
+    blank = (out["PO_norm"] == "") | (out["Part_norm"] == "")
+    out.loc[blank, "Duplicate PO Rows"] = 1
+    out.loc[blank, "Duplicate PO Combined Qty"] = out.loc[blank, "Qty"]
+    out.loc[blank, "Duplicate PO Combined Total"] = out.loc[blank, "Total Invoice"]
     return out, raw, tx_sheet
 
 
@@ -664,11 +778,11 @@ def load_hasp_sheet(xl: pd.ExcelFile, hasp_sheet: str = "HASP") -> pd.DataFrame:
     for col in ["Qty", "Unit Price", "Invoice Amount"]:
         out[col] = out[col].map(to_num)
 
-    out["PO_norm"] = out["PO"].map(lambda x: strip_excel_float_suffix(norm_text(x)))
+    out["PO_norm"] = out["PO"].map(norm_id)
     out["Part_norm"] = out["Part Number"].map(norm_part)
-    out["UOM_norm"] = out["UOM"].map(norm_uom)
+    out["UOM_norm"] = out["UOM"].map(norm_text)
     out["Reference Number_norm"] = out["Reference Number"].map(norm_text)
-    out["Clearing Number_norm"] = out["Clearing Number"].map(lambda x: re.sub(r"\.0$", "", norm_text(x)))
+    out["Clearing Number_norm"] = out["Clearing Number"].map(norm_id)
 
     out["PO Normalization Changed"] = out["PO Raw Text"] != out["PO_norm"]
 
@@ -677,16 +791,12 @@ def load_hasp_sheet(xl: pd.ExcelFile, hasp_sheet: str = "HASP") -> pd.DataFrame:
 
 def load_me2n_sheet(me2n_file: Optional[str], me2n_sheet: Optional[str]) -> Optional[pd.DataFrame]:
     """
-    Load a SAP me2n export. Columns are picked by (case-insensitive) header
-    name rather than position, with partial-name fallback, since SAP export
-    layouts vary. Expected headers include: Purchasing Document,
-    PO history/release documentation, Document Date, Item, Material,
-    Short Text, Order Quantity, Still to be delivered (qty),
-    Still to be invoiced (qty/val.), Deletion Indicator, Item Category,
-    Release indicator, Release Strategy, Net price, Currency, Price Unit,
-    Delivery Date.
+    Load a SAP me2n export. Columns are picked per ME2N_COLUMNS by
+    (case-insensitive) header name rather than position, with partial-name
+    fallback, since SAP export layouts vary.
 
-    A SQL replacement must return those columns plus the normalized ones:
+    A SQL replacement must return the ME2N_COLUMNS columns plus the
+    normalized ones:
       PO_norm (left-10 PO), Material_norm, Material_part_norm,
       ShortText_norm, POH_raw, POH_populated (bool),
       Deletion Indicator_norm, Item Category_norm, Release indicator_norm,
@@ -711,26 +821,7 @@ def load_me2n_sheet(me2n_file: Optional[str], me2n_sheet: Optional[str]) -> Opti
                 return raw[c]
         return pd.Series([np.nan] * len(raw))
 
-    out = pd.DataFrame({
-        "Purchasing Document": pick("Purchasing Document"),
-        "POH": pick("PO history/release documentation"),
-        "Document Date": pick("Document Date"),
-        "Item": pick("Item"),
-        "Material": pick("Material"),
-        "Short Text": pick("Short Text"),
-        "Order Quantity": pick("Order Quantity"),
-        "Still to be delivered (qty)": pick("Still to be delivered (qty)"),
-        "Still to be invoiced (qty)": pick("Still to be invoiced (qty)"),
-        "Still to be invoiced (val.)": pick("Still to be invoiced (val.)"),
-        "Deletion Indicator": pick("Deletion Indicator"),
-        "Item Category": pick("Item Category"),
-        "Release indicator": pick("Release indicator"),
-        "Release Strategy": pick("Release Strategy"),
-        "Net price": pick("Net price"),
-        "Currency": pick("Currency"),
-        "Price Unit": pick("Price Unit"),
-        "Delivery Date": pick("Delivery Date"),
-    })
+    out = pd.DataFrame({name: pick(header) for name, header in ME2N_COLUMNS.items()})
     # Normalize
     out["PO_norm"] = out["Purchasing Document"].map(norm_po)
     out["Material_norm"] = out["Material"].map(norm_text)
@@ -788,36 +879,58 @@ def load_contract_pricing(contract_file: Optional[str], contract_sheet: Optional
 # LOOKUP INDEXES (built once from the loaded data)
 # =============================================================================
 
-def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
+def prepare_hasp_indexes(hasp: pd.DataFrame, relevant_pos: Optional[set] = None) -> dict:
     """Build the HASP lookup structures used by match_transaction:
       - po_set_norm / po_set_raw_text: PO existence sets
-      - grp_po_part: aggregates keyed by (PO_norm, Part_norm)
-      - grp_po_only: aggregates keyed by PO_norm (fallback)
+      - grp_po_part: aggregate row per (PO_norm, Part_norm) key
+      - grp_po_only: aggregate row per PO_norm key (fallback)
       - hasp_lines_by_po_part: raw line groups for subset matching
 
     Both group levels also carry the matched HASP material (hasp_part_norm /
     hasp_part_raw_text) so contract pricing can be looked up from HASP.
+
+    relevant_pos: when given, the aggregates and line map cover only those
+    normalized POs — they are the only keys ever looked up, so skipping the
+    rest of the HASP sheet changes nothing but the build time. The PO
+    existence sets always cover the full sheet.
     """
     po_set_norm = set(hasp["PO_norm"].dropna().astype(str))
     po_set_raw_text = set(hasp["PO Raw Text"].dropna().astype(str))
 
+    if relevant_pos is not None:
+        hasp = hasp[hasp["PO_norm"].isin(relevant_pos)]
+
+    # Signed quantity: reversal lines (positive qty, NEGATIVE invoice amount
+    # = shipment returned/canceled) deduct their quantity from the running
+    # received qty instead of adding it. All qty totals and the line-level
+    # matching quantities below net reversals this way.
+    _qty_num = pd.to_numeric(hasp["Qty"], errors="coerce")
+    _amt_num = pd.to_numeric(hasp["Invoice Amount"], errors="coerce")
+    signed_qty = _qty_num.mask((_qty_num > QTY_TOL) & (_amt_num < -AMOUNT_TOL), -_qty_num)
+    hasp = hasp.assign(_qty_signed=signed_qty)
+
+    # Aggregations shared by both key levels (PO+Part and PO-only).
+    common_aggs = dict(
+        hasp_qty_total=("_qty_signed", "sum"),
+        hasp_invoice_amount=("Invoice Amount", "sum"),
+        hasp_receipt_date=("Receipt Date", "max"),
+        hasp_line_count=("PO_norm", "size"),
+        matched_hasp_rows=("_hasp_row", safe_join),
+        matched_hasp_raw_pos=("PO Raw", safe_join),
+        matched_hasp_norm_pos=("PO_norm", safe_join),
+        normalization_recovered_po_match=("PO Normalization Changed", "any"),
+        hasp_paid_dates=("Paid Date", join_unique_dates),
+        hasp_est_payment_dates=("Est. Paymt. Date", join_unique_dates),
+        hasp_clearing_numbers=("Clearing Number_norm", join_unique_text),
+        hasp_part_raw_text=("Part Number", first_nonblank_norm_text),
+    )
+
     grp_po_part = (
         hasp.groupby(["PO_norm", "Part_norm"], dropna=False)
         .agg(
-            hasp_qty_total=("Qty", "sum"),
-            hasp_invoice_amount=("Invoice Amount", "sum"),
-            hasp_unit_price=("Unit Price", lambda s: s.dropna().iloc[0] if len(s.dropna()) else np.nan),
-            hasp_receipt_date=("Receipt Date", "max"),
-            hasp_line_count=("PO_norm", "size"),
+            hasp_unit_price=("Unit Price", first_nonna),
             hasp_uoms=("UOM_norm", lambda s: "&".join(sorted(s.dropna().astype(str)))),
-            matched_hasp_rows=("_hasp_row", safe_join),
-            matched_hasp_raw_pos=("PO Raw", safe_join),
-            matched_hasp_norm_pos=("PO_norm", safe_join),
-            normalization_recovered_po_match=("PO Normalization Changed", "any"),
-            hasp_paid_dates=("Paid Date", join_unique_dates),
-            hasp_est_payment_dates=("Est. Paymt. Date", join_unique_dates),
-            hasp_clearing_numbers=("Clearing Number_norm", join_unique_text),
-            hasp_part_raw_text=("Part Number", first_nonblank_norm_text),
+            **common_aggs,
         )
         .reset_index()
     )
@@ -825,85 +938,77 @@ def prepare_hasp_indexes(hasp: pd.DataFrame) -> dict:
     grp_po_only = (
         hasp.groupby(["PO_norm"], dropna=False)
         .agg(
-            hasp_qty_total=("Qty", "sum"),
-            hasp_invoice_amount=("Invoice Amount", "sum"),
-            hasp_receipt_date=("Receipt Date", "max"),
-            hasp_line_count=("PO_norm", "size"),
-            matched_hasp_rows=("_hasp_row", safe_join),
-            matched_hasp_raw_pos=("PO Raw", safe_join),
-            matched_hasp_norm_pos=("PO_norm", safe_join),
-            normalization_recovered_po_match=("PO Normalization Changed", "any"),
-            hasp_paid_dates=("Paid Date", join_unique_dates),
-            hasp_est_payment_dates=("Est. Paymt. Date", join_unique_dates),
-            hasp_clearing_numbers=("Clearing Number_norm", join_unique_text),
             hasp_blank_part_all=("Part_norm", lambda s: all((not str(x).strip()) for x in s.fillna(""))),
             hasp_distinct_part_count=("Part_norm", lambda s: len({str(x).strip() for x in s.fillna("") if str(x).strip()})),
             hasp_part_norm=("Part_norm", sole_distinct_part),
-            hasp_part_raw_text=("Part Number", first_nonblank_norm_text),
+            **common_aggs,
         )
         .reset_index()
     )
 
-    # Max qty received on any single receipt date per group (undated lines
-    # form one bucket). Computed separately because named aggs span only one
-    # column; merged into both aggregate frames.
-    per_date_part = (
-        hasp.groupby(["PO_norm", "Part_norm", "Receipt Date"], dropna=False)["Qty"].sum()
-        .groupby(level=["PO_norm", "Part_norm"]).max()
-        .rename("hasp_max_same_date_qty").reset_index()
-    )
-    grp_po_part = grp_po_part.merge(per_date_part, on=["PO_norm", "Part_norm"], how="left")
+    # Per-key extras that named aggs can't express (max same-date qty spans
+    # an extra groupby level; the reference aggregates span multiple
+    # columns): computed per key level and merged into the aggregate frames.
+    def _ref_aggregates(df: pd.DataFrame) -> pd.Series:
+        refs_text, amounts_text = payments_by_reference(df["Reference Number"], df["Invoice Amount"], df["Qty"])
+        return pd.Series({
+            "hasp_reference_numbers": refs_text,
+            "hasp_payment_amounts": amounts_text,
+            "hasp_reversal_refs": fully_returned_references(
+                df["Reference Number"], df["Qty"], df["Invoice Amount"]
+            ),
+            "hasp_multi_ref_same_gr_date": multiple_refs_same_gr_date(
+                df["Receipt Date"], df["Reference Number"]
+            ),
+        })
 
-    per_date_po = (
-        hasp.groupby(["PO_norm", "Receipt Date"], dropna=False)["Qty"].sum()
-        .groupby(level="PO_norm").max()
-        .rename("hasp_max_same_date_qty").reset_index()
-    )
-    grp_po_only = grp_po_only.merge(per_date_po, on=["PO_norm"], how="left")
+    ref_cols = ["hasp_reference_numbers", "hasp_payment_amounts", "hasp_reversal_refs"]
+    merged_levels = []
+    for keys, grp in ((["PO_norm", "Part_norm"], grp_po_part), (["PO_norm"], grp_po_only)):
+        # Max qty received on any single receipt date per group (undated
+        # lines form one bucket).
+        per_date = (
+            hasp.groupby(keys + ["Receipt Date"], dropna=False)["_qty_signed"].sum()
+            .groupby(level=keys).max()
+            .rename("hasp_max_same_date_qty").reset_index()
+        )
+        per_ref = (
+            hasp.groupby(keys, dropna=False)[["Reference Number", "Invoice Amount", "Receipt Date", "Qty"]]
+            .apply(_ref_aggregates).reset_index()
+        )
+        grp = grp.merge(per_date, on=keys, how="left").merge(per_ref, on=keys, how="left")
+        grp[ref_cols] = grp[ref_cols].fillna("")
+        grp["hasp_multi_ref_same_gr_date"] = grp["hasp_multi_ref_same_gr_date"].fillna(False).astype(bool)
+        merged_levels.append(grp)
+    grp_po_part, grp_po_only = merged_levels
 
-    # Reference numbers + per-reference amount sums span two columns, so
-    # (like the per-date qty above) they are computed separately and merged
-    # into both aggregate frames.
-    def _refs_and_amounts(df: pd.DataFrame) -> pd.Series:
-        refs_text, amounts_text = payments_by_reference(df["Reference Number"], df["Invoice Amount"])
-        return pd.Series({"hasp_reference_numbers": refs_text,
-                          "hasp_payment_amounts": amounts_text})
+    # Build raw line map for per-line matching by (PO_norm, Part_norm).
+    # Receipt dates are parsed once here (vectorized) so the per-row subset
+    # matching never re-parses them.
+    cols_keep = [
+        "PO_norm", "PO Raw",
+        "Part_norm", "Part Number",
+        "Qty", "Unit Price", "Invoice Amount",
+        "Receipt Date", "Paid Date", "Est. Paymt. Date", "Clearing Number", "Reference Number",
+        "_hasp_row",
+    ]
+    lines = hasp[cols_keep].copy()
+    lines["_receipt_dt"] = pd.to_datetime(lines["Receipt Date"], errors="coerce")
+    lines["_qty_f"] = hasp["_qty_signed"]
+    hasp_lines_by_po_part = dict(iter(lines.groupby(["PO_norm", "Part_norm"], dropna=False)))
+    hasp_lines_by_po = dict(iter(lines.groupby("PO_norm", dropna=False)))
 
-    ref_cols = ["hasp_reference_numbers", "hasp_payment_amounts"]
-    per_ref_part = (
-        hasp.groupby(["PO_norm", "Part_norm"], dropna=False)[["Reference Number", "Invoice Amount"]]
-        .apply(_refs_and_amounts).reset_index()
-    )
-    grp_po_part = grp_po_part.merge(per_ref_part, on=["PO_norm", "Part_norm"], how="left")
-    grp_po_part[ref_cols] = grp_po_part[ref_cols].fillna("")
-
-    per_ref_po = (
-        hasp.groupby(["PO_norm"], dropna=False)[["Reference Number", "Invoice Amount"]]
-        .apply(_refs_and_amounts).reset_index()
-    )
-    grp_po_only = grp_po_only.merge(per_ref_po, on=["PO_norm"], how="left")
-    grp_po_only[ref_cols] = grp_po_only[ref_cols].fillna("")
-
-    # Build raw line map for per-line matching by (PO_norm, Part_norm)
-    hasp_lines_by_po_part = {}
-    if hasp is not None and not hasp.empty:
-        cols_keep = [
-            "PO_norm", "PO Raw",
-            "Part_norm", "Part Number",
-            "Qty", "Unit Price", "Invoice Amount",
-            "Receipt Date", "Paid Date", "Est. Paymt. Date", "Clearing Number", "Reference Number",
-            "_hasp_row",
-        ]
-        cols_keep = [c for c in cols_keep if c in hasp.columns]
-        for (po_key, part_key), sub in hasp.groupby(["PO_norm", "Part_norm"], dropna=False):
-            hasp_lines_by_po_part[(po_key, part_key)] = sub[cols_keep].copy()
-
+    # Group keys are unique, so the aggregate frames collapse to one row per
+    # key — keyed dicts make the per-transaction candidate lookup O(1).
     return {
         "po_set_norm": po_set_norm,
         "po_set_raw_text": po_set_raw_text,
-        "grp_po_part": grp_po_part,
-        "grp_po_only": grp_po_only,
+        "grp_po_part": {
+            (r["PO_norm"], r["Part_norm"]): r for _, r in grp_po_part.iterrows()
+        },
+        "grp_po_only": {r["PO_norm"]: r for _, r in grp_po_only.iterrows()},
         "hasp_lines_by_po_part": hasp_lines_by_po_part,
+        "hasp_lines_by_po": hasp_lines_by_po,
     }
 
 
@@ -932,9 +1037,9 @@ def prepare_me2n_indexes(me2n: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]
         .reset_index()
     )
     # If POH text extraction failed, infer from Document Date or movement quantities
-    grouped["sap_poh_populated"] = grouped.apply(
-        lambda r: bool(r["sap_poh_populated"] or r["sap_has_document_date"] or
-                       (not pd.isna(r["sap_tbd_qty_total"])) or (not pd.isna(r["sap_tbi_qty_total"]))), axis=1
+    grouped["sap_poh_populated"] = (
+        grouped["sap_poh_populated"] | grouped["sap_has_document_date"]
+        | grouped["sap_tbd_qty_total"].notna() | grouped["sap_tbi_qty_total"].notna()
     )
     return grouped
 
@@ -973,9 +1078,9 @@ def prepare_contract_indexes(contract_df: Optional[pd.DataFrame]) -> Optional[Di
                 Contracts=("Contract", join_unique_text) if "Contract" in df.columns else (key_col, lambda s: ""),
                 Contract_Line_Count=(key_col, "size"),
                 **{
-                    "Contract Price 2025": ("Contract Price 2025", lambda s: s.dropna().iloc[0] if len(s.dropna()) else np.nan),
-                    "Contract Price 2024": ("Contract Price 2024", lambda s: s.dropna().iloc[0] if len(s.dropna()) else np.nan),
-                    "Contract Price 2023": ("Contract Price 2023", lambda s: s.dropna().iloc[0] if len(s.dropna()) else np.nan),
+                    "Contract Price 2025": ("Contract Price 2025", first_nonna),
+                    "Contract Price 2024": ("Contract Price 2024", first_nonna),
+                    "Contract Price 2023": ("Contract Price 2023", first_nonna),
                     "Contract Price 2025 Text": ("Contract Price 2025 Raw", first_nonnumeric_text),
                     "Contract Price 2024 Text": ("Contract Price 2024 Raw", first_nonnumeric_text),
                     "Contract Price 2023 Text": ("Contract Price 2023 Raw", first_nonnumeric_text),
@@ -1011,50 +1116,47 @@ def prepare_contract_indexes(contract_df: Optional[pd.DataFrame]) -> Optional[Di
 # =============================================================================
 
 def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
-                             row: pd.Series, norm_recovered_only: bool) -> MatchResult:
-    """Build a MatchResult by aggregating the selected subset of HASP lines."""
+                             row: pd.Series, norm_recovered_only: bool,
+                             match_type: str = MATCH_PO_PART,
+                             all_lines_df: Optional[pd.DataFrame] = None) -> MatchResult:
+    """Build a MatchResult by aggregating the selected subset of HASP lines.
+    sel_df columns are guaranteed by prepare_hasp_indexes' line map.
+
+    match_type=MATCH_PO_ONLY marks a subset chosen from the whole PO's lines
+    (part-level match failed): the HASP unit price is not comparable to the
+    input part there, so price fields follow the PO-only conventions.
+
+    all_lines_df: the full line pool the subset was chosen from — reversal
+    lines (positive qty, negative amount) under the matched references are
+    netted there even when the subset itself excluded them."""
     qty = row.get("Qty")
     price = row.get("Unit Price")
     total = row.get("Total Invoice")
 
-    qty_sum = float(sel_df["Qty"].sum()) if "Qty" in sel_df else np.nan
-    unit_price = (
-        sel_df["Unit Price"].dropna().iloc[0]
-        if "Unit Price" in sel_df and len(sel_df["Unit Price"].dropna())
-        else np.nan
-    )
-    inv_amt_sum = float(sel_df["Invoice Amount"].sum()) if "Invoice Amount" in sel_df else np.nan
-    receipt_date = (
-        pd.to_datetime(sel_df["Receipt Date"], errors="coerce").max()
-        if "Receipt Date" in sel_df
-        else pd.NaT
+    sel_refs = {
+        strip_excel_float_suffix(str(r).strip())
+        for r in sel_df["Reference Number"]
+        if not pd.isna(r) and str(r).strip()
+    }
+    reversal_pool = all_lines_df if all_lines_df is not None else sel_df
+    reversal_refs = fully_returned_references(
+        reversal_pool["Reference Number"], reversal_pool["Qty"],
+        reversal_pool["Invoice Amount"], restrict_to=sel_refs,
     )
 
-    if "Reference Number" in sel_df and "Invoice Amount" in sel_df:
-        ref_numbers, payment_amounts = payments_by_reference(
-            sel_df["Reference Number"], sel_df["Invoice Amount"]
-        )
-    else:
-        ref_numbers, payment_amounts = "", ""
-    paid_dates = join_unique_dates(sel_df["Paid Date"]) if "Paid Date" in sel_df else ""
-    est_pay_dates = join_unique_dates(sel_df["Est. Paymt. Date"]) if "Est. Paymt. Date" in sel_df else ""
-    clearing_numbers = join_unique_text(sel_df["Clearing Number"]) if "Clearing Number" in sel_df else ""
+    qty_sum = float(sel_df["_qty_f"].sum())  # signed: reversal lines deduct
+    unit_price = first_nonna(sel_df["Unit Price"])
+    inv_amt_sum = float(sel_df["Invoice Amount"].sum())
+    receipt_date = sel_df["_receipt_dt"].max()
 
-    matched_rows = safe_join(sel_df["_hasp_row"]) if "_hasp_row" in sel_df else ""
-    matched_raw_pos = safe_join(sel_df["PO Raw"]) if "PO Raw" in sel_df else ""
-    matched_norm_pos = safe_join(sel_df["PO_norm"]) if "PO_norm" in sel_df else ""
+    ref_numbers, payment_amounts = payments_by_reference(
+        sel_df["Reference Number"], sel_df["Invoice Amount"], sel_df["Qty"]
+    )
 
-    # All lines in sel_df share one (PO_norm, Part_norm) key by construction
-    part_norm = str(sel_df["Part_norm"].iloc[0] or "") if "Part_norm" in sel_df and len(sel_df) else ""
-    part_raw_text = first_nonblank_norm_text(sel_df["Part Number"]) if "Part Number" in sel_df else ""
-
-    if "Qty" in sel_df and "Receipt Date" in sel_df:
-        max_same_date_qty = (
-            sel_df.groupby(pd.to_datetime(sel_df["Receipt Date"], errors="coerce"), dropna=False)["Qty"]
-            .sum().max()
-        )
-    else:
-        max_same_date_qty = np.nan
+    max_same_date_qty = (
+        sel_df.groupby(sel_df["_receipt_dt"], dropna=False)["_qty_f"]
+        .sum().max()
+    )
 
     recovered_local = bool(
         norm_recovered_only or bool(row.get("PO Normalization Changed", False))
@@ -1064,33 +1166,57 @@ def build_line_subset_result(sel_df: pd.DataFrame, base_reason: str,
     if recovered_local:
         reason_local += " PO normalization likely recovered at least one match that raw text would have missed."
 
+    if match_type == MATCH_PO_ONLY:
+        # Part-level match failed: the subset's unit price is not comparable
+        # to the input part; material only carried when unambiguous.
+        distinct_parts = {str(x).strip() for x in sel_df["Part_norm"].fillna("") if str(x).strip()}
+        po_only_part = sole_distinct_part(sel_df["Part_norm"])
+        price_fields = dict(
+            hasp_unit_price=np.nan,
+            price_match=None,
+            hasp_blank_part_all=not distinct_parts,
+            hasp_distinct_part_count=len(distinct_parts),
+            hasp_part_norm=po_only_part,
+            hasp_part_raw_text=first_nonblank_norm_text(sel_df["Part Number"]) if po_only_part else "",
+            details=f"PO-only match using a subset of HASP lines (count={int(len(sel_df))}); part-level match failed.",
+        )
+    else:
+        price_fields = dict(
+            hasp_unit_price=unit_price,
+            price_match=num_equal(price, unit_price, PRICE_TOL),
+            # All lines in sel_df share one (PO_norm, Part_norm) key by construction
+            hasp_part_norm=str(sel_df["Part_norm"].iloc[0] or ""),
+            hasp_part_raw_text=first_nonblank_norm_text(sel_df["Part Number"]),
+            details=f"Matched on normalized PO + Part using a subset of HASP lines (count={int(len(sel_df))}).",
+        )
+
     return MatchResult(
         found=True,
-        match_type=MATCH_PO_PART,
+        match_type=match_type,
         po_found=True,
         candidate_count=int(len(sel_df)),
         hasp_qty_total=qty_sum,
-        hasp_unit_price=unit_price,
         hasp_invoice_amount=inv_amt_sum,
         hasp_receipt_date=receipt_date,
         qty_match=num_equal(qty, qty_sum, QTY_TOL),
-        price_match=num_equal(price, unit_price, PRICE_TOL),
         amount_match=num_equal(total, inv_amt_sum, AMOUNT_TOL),
-        details=f"Matched on normalized PO + Part using a subset of HASP lines (count={int(len(sel_df))}).",
         match_reason=reason_local,
-        matched_hasp_rows=matched_rows,
-        matched_hasp_raw_pos=matched_raw_pos,
-        matched_hasp_norm_pos=matched_norm_pos,
+        matched_hasp_rows=safe_join(sel_df["_hasp_row"]),
+        matched_hasp_raw_pos=safe_join(sel_df["PO Raw"]),
+        matched_hasp_norm_pos=safe_join(sel_df["PO_norm"]),
         normalization_recovered_po_match=recovered_local,
         hasp_reference_numbers=ref_numbers,
         hasp_payment_amounts=payment_amounts,
-        hasp_paid_dates=paid_dates,
-        hasp_est_payment_dates=est_pay_dates,
-        hasp_clearing_numbers=clearing_numbers,
+        hasp_reversal_refs=reversal_refs,
+        hasp_paid_dates=join_unique_dates(sel_df["Paid Date"]),
+        hasp_est_payment_dates=join_unique_dates(sel_df["Est. Paymt. Date"]),
+        hasp_clearing_numbers=join_unique_text(sel_df["Clearing Number"]),
         hasp_line_count=int(len(sel_df)),
-        hasp_part_norm=part_norm,
-        hasp_part_raw_text=part_raw_text,
         hasp_max_same_date_qty=max_same_date_qty,
+        hasp_multi_ref_same_gr_date=multiple_refs_same_gr_date(
+            sel_df["Receipt Date"], sel_df["Reference Number"]
+        ),
+        **price_fields,
     )
 
 
@@ -1099,29 +1225,34 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
     Subset-aware matching within a (PO, Part) group of HASP lines:
       1. a single line with exact qty (chosen by receipt-date proximity), else
       2. a two-line combination whose qty sum equals the transaction qty
-         (only attempted for small groups, to keep it fast).
+         (only attempted for small groups, to keep it fast), else
+      3. a single line with exact qty received BEFORE the invoice date
+         (delivered before invoiced — exact qty on the matched part only).
+    Attempts 1 and 2 only consider receipts on/after the invoice date.
     Returns (selected lines, reason) or (None, "") when no subset matches.
     """
-    df = lines_df.copy()
+    df = lines_df
 
     # Optional filter: only consider receipts on/after the invoice date
-    if pd.notna(inv_dt) and "Receipt Date" in df.columns:
-        df = df[pd.to_datetime(df["Receipt Date"], errors="coerce") >= inv_dt].copy()
+    # (_receipt_dt is parsed once in prepare_hasp_indexes)
+    if pd.notna(inv_dt):
+        df = df[df["_receipt_dt"] >= inv_dt]
 
-    # 1) SINGLE-LINE exact qty match (choose by receipt date proximity)
-    if "Qty" in df.columns:
-        single_exact = df[df["Qty"].apply(lambda x: num_equal(x, qty, QTY_TOL))]
+    # 1) SINGLE-LINE exact qty match (choose by receipt date proximity);
+    # NaN on either side never matches, mirroring num_equal.
+    qty_n = to_num(qty)
+    if pd.isna(qty_n):
+        single_exact = df.iloc[0:0]
     else:
-        single_exact = pd.DataFrame()
-
+        single_exact = df[(df["_qty_f"] - float(qty_n)).abs() <= QTY_TOL]
     if not single_exact.empty:
         chosen = pick_line_closest_to_invoice(single_exact, inv_dt)
         return chosen, "Matched on normalized PO + Part using single HASP line with exact Qty."
 
     # 2) TWO-LINE combination whose qty sum equals the transaction qty
     n = len(df)
-    if n <= MAX_LINES_FOR_PAIR_SEARCH and "Qty" in df.columns:
-        q_list = df["Qty"].astype(float).tolist()
+    if n <= MAX_LINES_FOR_PAIR_SEARCH:
+        q_list = df["_qty_f"].tolist()
         idx_list = df.index.tolist()
         best_pair = None
         best_pair_score = float("-inf")
@@ -1131,8 +1262,8 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
             for j in range(i + 1, n):
                 qsum = float(q_list[i] + q_list[j])
                 if num_equal(qsum, qty, QTY_TOL):
-                    rd_i = df.loc[idx_list[i], "Receipt Date"] if "Receipt Date" in df.columns else pd.NaT
-                    rd_j = df.loc[idx_list[j], "Receipt Date"] if "Receipt Date" in df.columns else pd.NaT
+                    rd_i = df.loc[idx_list[i], "Receipt Date"]
+                    rd_j = df.loc[idx_list[j], "Receipt Date"]
                     score = 0.0
                     if receipt_date_ok(rd_i, inv_dt):
                         score += 1.0
@@ -1151,26 +1282,121 @@ def find_line_subset_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optiona
                 "Matched on normalized PO + Part using two HASP lines whose Qty sum equals the transaction Qty.",
             )
 
+    # 3) DELIVERED BEFORE INVOICED (last resort): the date filter above
+    # excluded receipts before the invoice date, but a PO can be delivered
+    # before it is invoiced. Accept one of those lines only on the strictest
+    # evidence — a single line with the exact invoice qty. Lines with no
+    # receipt date stay excluded (an unknown date is not evidence of early
+    # delivery); among several candidates the latest receipt (closest to the
+    # invoice date) wins.
+    if pd.notna(inv_dt) and not pd.isna(qty_n):
+        earlier = lines_df[lines_df["_receipt_dt"] < inv_dt]
+        exact = earlier[(earlier["_qty_f"] - float(qty_n)).abs() <= QTY_TOL]
+        if not exact.empty:
+            chosen = exact.loc[[exact["_receipt_dt"].idxmax()]]
+            return chosen, (
+                "Matched on normalized PO + Part using a single HASP line with exact Qty "
+                "received before the invoice date (delivered before invoiced)."
+            )
+
     return None, ""
 
 
-def select_hasp_candidates(po: str, part, indexes: dict) -> Tuple[pd.DataFrame, str]:
-    """Pick aggregate candidates: (PO + Part) first, then PO-only fallback."""
-    grp_po_part = indexes.get("grp_po_part")
-    grp_po_only = indexes.get("grp_po_only")
+def expand_subset_with_same_reference_lines(sel_df: pd.DataFrame, reason: str,
+                                            po_lines: Optional[pd.DataFrame],
+                                            row: pd.Series) -> Tuple[pd.DataFrame, str]:
+    """The transaction's qty x unit price sometimes differs from its invoiced
+    total (freight/fees embedded in the total). That is fine when the unit
+    price lines up and the amount paid under the matched reference — the
+    matched line plus other lines sharing its reference anywhere on the PO —
+    equals the invoiced total: those same-reference lines are pulled into the
+    match so amounts, payment coverage, and comments compare against what was
+    actually paid. Otherwise (any condition failing) the subset is returned
+    unchanged. The original lines stay first so part/price fields remain
+    anchored to the matched line."""
+    qty_n = to_num(row.get("Qty"))
+    price_n = to_num(row.get("Unit Price"))
+    total_n = to_num(row.get("Total Invoice"))
+    if po_lines is None or pd.isna(qty_n) or pd.isna(price_n) or pd.isna(total_n):
+        return sel_df, reason
+    # Only the embedded-fee shape: the invoiced total is NOT qty x price ...
+    if num_equal(qty_n * price_n, total_n, AMOUNT_TOL):
+        return sel_df, reason
+    # ... the unit price agrees with the matched line ...
+    if not num_equal(price_n, first_nonna(sel_df["Unit Price"]), PRICE_TOL):
+        return sel_df, reason
+    # ... and the plain subset amount does not already tie out.
+    if num_equal(total_n, float(sel_df["Invoice Amount"].sum()), AMOUNT_TOL):
+        return sel_df, reason
 
-    candidates = pd.DataFrame()
-    match_type_used = MATCH_PO_ONLY
+    sel_refs = {
+        strip_excel_float_suffix(str(r).strip())
+        for r in sel_df["Reference Number"]
+        if not pd.isna(r) and str(r).strip()
+    }
+    if not sel_refs:
+        return sel_df, reason
+    ref_keys = po_lines["Reference Number"].map(
+        lambda r: "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+    )
+    extras = po_lines[ref_keys.isin(sel_refs) & ~po_lines.index.isin(sel_df.index)]
+    if extras.empty:
+        return sel_df, reason
+    expanded = pd.concat([sel_df, extras])
+    # The reference's lines must cover the invoiced total exactly and leave
+    # the (reversal-netted) quantity untouched.
+    if not num_equal(total_n, float(expanded["Invoice Amount"].sum()), AMOUNT_TOL):
+        return sel_df, reason
+    if not num_equal(qty_n, float(expanded["_qty_f"].sum()), QTY_TOL):
+        return sel_df, reason
+    return expanded, reason + (
+        " Invoiced total exceeds qty x unit price; lines sharing the matched reference "
+        "cover the total exactly and were included in the match."
+    )
 
-    if grp_po_part is not None and str(part or "").strip():
-        candidates = grp_po_part[(grp_po_part["PO_norm"] == po) & (grp_po_part["Part_norm"] == part)].copy()
-        match_type_used = MATCH_PO_PART
 
-    if candidates.empty and grp_po_only is not None:
-        candidates = grp_po_only[grp_po_only["PO_norm"] == po].copy()
-        match_type_used = MATCH_PO_ONLY
+def find_po_only_reference_match(lines_df: pd.DataFrame, qty, inv_dt) -> Tuple[Optional[pd.DataFrame], str]:
+    """
+    Reference-level shipment matching for PO-only fallbacks: the whole-PO
+    aggregate spans every shipment on the PO (often far beyond the
+    DATE_MATCH_TOL_DAYS receipt window), so its qty total fails the
+    comparison even when one shipment is the obvious match. A shipment can
+    usually be identified by a single GR/reference: pick the reference whose
+    lines sum to the exact invoice qty. Among several candidates, one with a
+    receipt on/shortly after the invoice date wins.
+    Returns (selected lines, reason) or (None, "").
+    """
+    qty_n = to_num(qty)
+    if pd.isna(qty_n):
+        return None, ""
+    ref_keys = lines_df["Reference Number"].map(
+        lambda r: "" if pd.isna(r) else strip_excel_float_suffix(str(r).strip())
+    )
+    groups = [
+        sub for key, sub in lines_df.groupby(ref_keys)
+        if key and num_equal(sub["_qty_f"].sum(), float(qty_n), QTY_TOL)
+    ]
+    if not groups:
+        return None, ""
+    reason = (
+        "PO exists in HASP but part-level match failed; a single HASP reference's lines "
+        "match the invoice qty exactly (shipment identified by its GR/reference)."
+    )
+    chosen = next(
+        (g for g in groups if any(receipt_date_ok(d, inv_dt) for d in g["_receipt_dt"])),
+        groups[0],
+    )
+    return chosen, reason
 
-    return candidates, match_type_used
+
+def select_hasp_candidates(po: str, part, indexes: dict) -> Tuple[Optional[pd.Series], str]:
+    """Pick the aggregate candidate: (PO + Part) first, then PO-only fallback.
+    Group keys are unique, so each level yields at most one row."""
+    if str(part or "").strip():
+        candidate = indexes.get("grp_po_part", {}).get((po, part))
+        if candidate is not None:
+            return candidate, MATCH_PO_PART
+    return indexes.get("grp_po_only", {}).get(po), MATCH_PO_ONLY
 
 
 def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
@@ -1213,9 +1439,9 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
             normalization_recovered_po_match=False,
         )
 
-    candidates, match_type_used = select_hasp_candidates(po, part, indexes)
+    best_row, match_type_used = select_hasp_candidates(po, part, indexes)
 
-    if candidates.empty:
+    if best_row is None:
         reason = "PO exists in HASP, but no candidate survived fallback logic."
         return MatchResult(
             found=False,
@@ -1235,18 +1461,25 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
         if lines_df is not None and not lines_df.empty:
             subset, subset_reason = find_line_subset_match(lines_df, qty, inv_dt)
             if subset is not None:
-                return build_line_subset_result(subset, subset_reason, row, norm_recovered_only)
+                subset, subset_reason = expand_subset_with_same_reference_lines(
+                    subset, subset_reason, indexes.get("hasp_lines_by_po", {}).get(po), row
+                )
+                return build_line_subset_result(
+                    subset, subset_reason, row, norm_recovered_only, all_lines_df=lines_df
+                )
 
-    # Aggregated candidate scoring: prefer the candidate whose receipt date is
-    # on/shortly after the invoice date (first candidate wins ties).
-    best_row = None
-    best_score = float("-inf")
-    for i in range(len(candidates)):
-        r = candidates.iloc[i]
-        sc = 1.0 if receipt_date_ok(r.get("hasp_receipt_date"), inv_dt) else 0.0
-        if sc > best_score:
-            best_score = sc
-            best_row = r
+    # PO-only fallback whose whole-PO qty total disagrees with the invoice:
+    # try to identify the shipment by a single GR/reference before comparing
+    # against the (often multi-shipment) whole-PO aggregate.
+    if match_type_used == MATCH_PO_ONLY and not num_equal(qty, best_row.get("hasp_qty_total"), QTY_TOL):
+        po_lines = indexes.get("hasp_lines_by_po", {}).get(po)
+        if po_lines is not None and not po_lines.empty:
+            subset, subset_reason = find_po_only_reference_match(po_lines, qty, inv_dt)
+            if subset is not None:
+                return build_line_subset_result(
+                    subset, subset_reason, row, norm_recovered_only,
+                    match_type=MATCH_PO_ONLY, all_lines_df=po_lines,
+                )
 
     recovered = bool(
         norm_recovered_only
@@ -1254,74 +1487,66 @@ def match_transaction(row: pd.Series, indexes: dict) -> MatchResult:
         or bool(row.get("PO Normalization Changed", False))
     )
 
+    # MatchResult fields shared by the PO+Part and PO-only returns.
+    # (hasp_est_payment_dates is intentionally NOT carried for PO-only
+    # matches — too ambiguous to quote a planned payment date from them.)
+    common = dict(
+        found=True,
+        po_found=True,
+        candidate_count=1,
+        hasp_qty_total=best_row.get("hasp_qty_total"),
+        hasp_invoice_amount=best_row.get("hasp_invoice_amount"),
+        hasp_receipt_date=best_row.get("hasp_receipt_date"),
+        qty_match=num_equal(qty, best_row.get("hasp_qty_total"), QTY_TOL),
+        amount_match=num_equal(total, best_row.get("hasp_invoice_amount"), AMOUNT_TOL),
+        matched_hasp_rows=best_row.get("matched_hasp_rows", ""),
+        matched_hasp_raw_pos=best_row.get("matched_hasp_raw_pos", ""),
+        matched_hasp_norm_pos=best_row.get("matched_hasp_norm_pos", ""),
+        normalization_recovered_po_match=recovered,
+        hasp_reference_numbers=best_row.get("hasp_reference_numbers", ""),
+        hasp_payment_amounts=str(best_row.get("hasp_payment_amounts", "") or ""),
+        hasp_reversal_refs=str(best_row.get("hasp_reversal_refs", "") or ""),
+        hasp_paid_dates=best_row.get("hasp_paid_dates", ""),
+        hasp_clearing_numbers=best_row.get("hasp_clearing_numbers", ""),
+        hasp_line_count=int(best_row.get("hasp_line_count", 0)),
+        hasp_max_same_date_qty=best_row.get("hasp_max_same_date_qty"),
+        hasp_multi_ref_same_gr_date=bool(best_row.get("hasp_multi_ref_same_gr_date", False)),
+    )
+
     if match_type_used == MATCH_PO_PART:
         reason = "Matched on normalized PO + normalized part number."
         if recovered:
             reason += " PO normalization likely recovered at least one match that raw text would have missed."
         return MatchResult(
-            found=True,
             match_type=MATCH_PO_PART,
-            po_found=True,
-            candidate_count=len(candidates),
-            hasp_qty_total=best_row.get("hasp_qty_total"),
             hasp_unit_price=best_row.get("hasp_unit_price"),
-            hasp_invoice_amount=best_row.get("hasp_invoice_amount"),
-            hasp_receipt_date=best_row.get("hasp_receipt_date"),
-            qty_match=num_equal(qty, best_row.get("hasp_qty_total"), QTY_TOL),
             price_match=num_equal(price, best_row.get("hasp_unit_price"), PRICE_TOL),
-            amount_match=num_equal(total, best_row.get("hasp_invoice_amount"), AMOUNT_TOL),
             details=f"Matched on normalized PO + Part. HASP lines aggregated (line count={int(best_row.get('hasp_line_count', 0))}).",
             match_reason=reason,
-            matched_hasp_rows=best_row.get("matched_hasp_rows", ""),
-            matched_hasp_raw_pos=best_row.get("matched_hasp_raw_pos", ""),
-            matched_hasp_norm_pos=best_row.get("matched_hasp_norm_pos", ""),
-            normalization_recovered_po_match=recovered,
-            hasp_reference_numbers=best_row.get("hasp_reference_numbers", ""),
-            hasp_payment_amounts=str(best_row.get("hasp_payment_amounts", "") or ""),
-            hasp_paid_dates=best_row.get("hasp_paid_dates", ""),
             hasp_est_payment_dates=best_row.get("hasp_est_payment_dates", ""),
-            hasp_clearing_numbers=best_row.get("hasp_clearing_numbers", ""),
-            hasp_line_count=int(best_row.get("hasp_line_count", 0)),
             hasp_part_norm=str(best_row.get("Part_norm", "") or ""),
             hasp_part_raw_text=str(best_row.get("hasp_part_raw_text", "") or ""),
-            hasp_max_same_date_qty=best_row.get("hasp_max_same_date_qty"),
+            **common,
         )
-    else:
-        reason = "PO exists in HASP after normalization, but part-level match failed. Likely part mismatch, split, or missing part number."
-        if recovered:
-            reason += " PO normalization likely recovered the PO match."
-        # Material only carried when the PO's HASP lines have a single
-        # distinct non-blank part; the raw text must not leak otherwise.
-        po_only_part_norm = str(best_row.get("hasp_part_norm", "") or "")
-        return MatchResult(
-            found=True,
-            match_type=MATCH_PO_ONLY,
-            po_found=True,
-            candidate_count=len(candidates),
-            hasp_qty_total=best_row.get("hasp_qty_total"),
-            hasp_unit_price=np.nan,
-            hasp_invoice_amount=best_row.get("hasp_invoice_amount"),
-            hasp_receipt_date=best_row.get("hasp_receipt_date"),
-            qty_match=num_equal(qty, best_row.get("hasp_qty_total"), QTY_TOL),
-            price_match=None,
-            amount_match=num_equal(total, best_row.get("hasp_invoice_amount"), AMOUNT_TOL),
-            details="PO exists in HASP but part-level match failed after normalization.",
-            match_reason=reason,
-            matched_hasp_rows=best_row.get("matched_hasp_rows", ""),
-            matched_hasp_raw_pos=best_row.get("matched_hasp_raw_pos", ""),
-            matched_hasp_norm_pos=best_row.get("matched_hasp_norm_pos", ""),
-            normalization_recovered_po_match=recovered,
-            hasp_reference_numbers=best_row.get("hasp_reference_numbers", ""),
-            hasp_payment_amounts=str(best_row.get("hasp_payment_amounts", "") or ""),
-            hasp_paid_dates=best_row.get("hasp_paid_dates", ""),
-            hasp_clearing_numbers=best_row.get("hasp_clearing_numbers", ""),
-            hasp_line_count=int(best_row.get("hasp_line_count", 0)),
-            hasp_blank_part_all=bool(best_row.get("hasp_blank_part_all", False)),
-            hasp_distinct_part_count=int(best_row.get("hasp_distinct_part_count", 0)),
-            hasp_part_norm=po_only_part_norm,
-            hasp_part_raw_text=str(best_row.get("hasp_part_raw_text", "") or "") if po_only_part_norm else "",
-            hasp_max_same_date_qty=best_row.get("hasp_max_same_date_qty"),
-        )
+
+    reason = "PO exists in HASP after normalization, but part-level match failed. Likely part mismatch, split, or missing part number."
+    if recovered:
+        reason += " PO normalization likely recovered the PO match."
+    # Material only carried when the PO's HASP lines have a single
+    # distinct non-blank part; the raw text must not leak otherwise.
+    po_only_part_norm = str(best_row.get("hasp_part_norm", "") or "")
+    return MatchResult(
+        match_type=MATCH_PO_ONLY,
+        hasp_unit_price=np.nan,
+        price_match=None,
+        details="PO exists in HASP but part-level match failed after normalization.",
+        match_reason=reason,
+        hasp_blank_part_all=bool(best_row.get("hasp_blank_part_all", False)),
+        hasp_distinct_part_count=int(best_row.get("hasp_distinct_part_count", 0)),
+        hasp_part_norm=po_only_part_norm,
+        hasp_part_raw_text=str(best_row.get("hasp_part_raw_text", "") or "") if po_only_part_norm else "",
+        **common,
+    )
 
 # =============================================================================
 # CONTRACT PRICING ENRICHMENT
@@ -1335,26 +1560,31 @@ def contract_price_matches(price, price_list) -> Optional[bool]:
     return any(num_equal(price, cp, PRICE_TOL) for cp in price_list)
 
 
-def contract_price_for_invoice_date(row: pd.Series):
-    """Pick the contract price whose window contains the invoice date."""
+def contract_window_col(row: pd.Series) -> Optional[str]:
+    """The CONTRACT_PRICE_WINDOWS price column whose window contains the
+    row's invoice date, else None (missing/unparseable date included)."""
     inv_dt = pd.to_datetime(row.get("Invoice Date"), errors="coerce")
     if pd.isna(inv_dt):
-        return np.nan
+        return None
     for price_col, window_start, window_end in CONTRACT_PRICE_WINDOWS:
         if window_start <= inv_dt <= window_end:
-            return row.get(price_col)
-    return np.nan
+            return price_col
+    return None
+
+
+def contract_price_for_invoice_date(row: pd.Series):
+    """Pick the contract price whose window contains the invoice date."""
+    price_col = contract_window_col(row)
+    return row.get(price_col) if price_col else np.nan
 
 
 def contract_price_status_for_invoice_date(row: pd.Series) -> str:
     """Non-numeric contract price text (e.g. NOVATED, RFQ) for the invoice
     date's window year; falls back to the newest year's text when no window
     matches. '' when the applicable contract price is numeric or absent."""
-    inv_dt = pd.to_datetime(row.get("Invoice Date"), errors="coerce")
-    if not pd.isna(inv_dt):
-        for price_col, window_start, window_end in CONTRACT_PRICE_WINDOWS:
-            if window_start <= inv_dt <= window_end:
-                return str(row.get(f"{price_col} Text", "") or "")
+    price_col = contract_window_col(row)
+    if price_col:
+        return str(row.get(f"{price_col} Text", "") or "")
     for price_col, _, _ in CONTRACT_PRICE_WINDOWS:  # newest year first
         text = str(row.get(f"{price_col} Text", "") or "")
         if text:
@@ -1410,29 +1640,23 @@ def enrich_with_contract_pricing(
         df["Contract_Lookup_Part_norm"] = df["Contract_Lookup_Part_norm"].fillna("")
         return df
 
-    idx_raw = contract_idx.get("by_raw")
-    idx_norm = contract_idx.get("by_norm")
-
     merged = df
 
-    # Merge by raw part text first (preferred). NaN lookup keys are safe:
-    # the contract indexes contain no blank/NaN keys, so they join nothing.
-    if idx_raw is not None and not idx_raw.empty:
-        merged = merged.merge(
-            idx_raw.add_suffix("__raw"),
-            left_on="Contract_Lookup_Part_raw",
-            right_on="Part_raw_text__raw",
-            how="left",
-        )
-
-    # Fallback: merge by normalized part
-    if idx_norm is not None and not idx_norm.empty:
-        merged = merged.merge(
-            idx_norm.add_suffix("__norm"),
-            left_on="Contract_Lookup_Part_norm",
-            right_on="Part_norm__norm",
-            how="left",
-        )
+    # Merge by raw part text first (preferred), then by normalized part as
+    # the fallback. NaN lookup keys are safe: the contract indexes contain
+    # no blank/NaN keys, so they join nothing.
+    for idx_key, lookup_col, part_col, suffix in (
+        ("by_raw", "Contract_Lookup_Part_raw", "Part_raw_text", "__raw"),
+        ("by_norm", "Contract_Lookup_Part_norm", "Part_norm", "__norm"),
+    ):
+        idx = contract_idx.get(idx_key)
+        if idx is not None and not idx.empty:
+            merged = merged.merge(
+                idx.add_suffix(suffix),
+                left_on=lookup_col,
+                right_on=part_col + suffix,
+                how="left",
+            )
 
     # Coalesce values: prefer raw-derived, then normalized-derived
     def coalesce(col_base: str):
@@ -1447,20 +1671,23 @@ def enrich_with_contract_pricing(
         else:
             return pd.Series([np.nan] * len(merged), index=merged.index)
 
-    # IDs & price strings
-    merged["Contract IDs"] = coalesce("Contracts").fillna("")
-    merged["Contract Prices"] = coalesce("Contract_Prices").fillna("")
-    merged["Contract Line Count"] = coalesce("Contract_Line_Count")
-
-    # Price list and year-specific prices
-    merged["Contract_Price_List"] = coalesce("Contract_Price_List")
-    merged["Contract Price 2025"] = coalesce("Contract Price 2025")
-    merged["Contract Price 2024"] = coalesce("Contract Price 2024")
-    merged["Contract Price 2023"] = coalesce("Contract Price 2023")
-    # Non-numeric contract price text per year (e.g. NOVATED, RFQ)
-    merged["Contract Price 2025 Text"] = coalesce("Contract Price 2025 Text").fillna("")
-    merged["Contract Price 2024 Text"] = coalesce("Contract Price 2024 Text").fillna("")
-    merged["Contract Price 2023 Text"] = coalesce("Contract Price 2023 Text").fillna("")
+    # IDs, price strings/lists, year-specific prices, and the non-numeric
+    # contract price text per year (e.g. NOVATED, RFQ). Text-ish columns
+    # (blank_fill) read '' rather than NaN when no contract matched.
+    for out_col, base, blank_fill in (
+        ("Contract IDs", "Contracts", True),
+        ("Contract Prices", "Contract_Prices", True),
+        ("Contract Line Count", "Contract_Line_Count", False),
+        ("Contract_Price_List", "Contract_Price_List", False),
+        ("Contract Price 2025", "Contract Price 2025", False),
+        ("Contract Price 2024", "Contract Price 2024", False),
+        ("Contract Price 2023", "Contract Price 2023", False),
+        ("Contract Price 2025 Text", "Contract Price 2025 Text", True),
+        ("Contract Price 2024 Text", "Contract Price 2024 Text", True),
+        ("Contract Price 2023 Text", "Contract Price 2023 Text", True),
+    ):
+        values = coalesce(base)
+        merged[out_col] = values.fillna("") if blank_fill else values
 
     # Legacy list-based matching
     merged["Invoice Matches Contract Price"] = merged.apply(
@@ -1497,13 +1724,20 @@ def enrich_with_contract_pricing(
     return merged
 
 # =============================================================================
-# CATEGORIZATION — the H-category decision tree (me2n + HASP + BDSI tx)
+# CATEGORIZATION — the H-category decision tree (me2n + HASP + client tx)
 # =============================================================================
 
 def all_core_fields_line_up(row: pd.Series, match: MatchResult) -> bool:
     """True when qty, price (directly or via contract), and amount all agree
-    for a PO+Part match — the precondition for the payment branches."""
+    between HASP and the input row — the precondition for the payment
+    branches. On a PO-only match the material is named differently, so the
+    unit price is not comparable part-level; genuine qty AND amount
+    agreement on the whole PO stands in for the price check there."""
+    if not match.found:
+        return False
     qty_ok = is_trueish(match.qty_match)
+    if match.match_type == MATCH_PO_ONLY:
+        return qty_ok and is_trueish(match.amount_match)
     amt_ok = is_trueish(match.amount_match) or pd.isna(row.get("Total Invoice")) or pd.isna(match.hasp_invoice_amount)
     if is_trueish(match.price_match):
         price_ok = True
@@ -1511,7 +1745,7 @@ def all_core_fields_line_up(row: pd.Series, match: MatchResult) -> bool:
         invoice_contract = row.get("Invoice Matches Contract Price")
         hasp_contract = row.get("HASP Matches Contract Price")
         price_ok = bool(is_trueish(invoice_contract) and is_trueish(hasp_contract))
-    return bool(match.found and match.match_type == MATCH_PO_PART and qty_ok and price_ok and amt_ok)
+    return bool(match.match_type == MATCH_PO_PART and qty_ok and price_ok and amt_ok)
 
 
 def normalize_like_hasp(contract_prices, hasp_price, tolerance: float = PRICE_TOL):
@@ -1529,16 +1763,9 @@ def normalize_like_hasp(contract_prices, hasp_price, tolerance: float = PRICE_TO
     # Collect candidates
     if contract_prices is None:
         return None
-    if isinstance(contract_prices, (pd.Series, list, tuple)):
-        raw_list = list(contract_prices)
-    else:
-        raw_list = [contract_prices]
-
-    parsed = []
-    for x in raw_list:
-        fx = to_num(x)
-        if not pd.isna(fx):
-            parsed.append(float(fx))
+    if not isinstance(contract_prices, (pd.Series, list, tuple)):
+        contract_prices = [contract_prices]
+    parsed = [float(fx) for fx in map(to_num, contract_prices) if not pd.isna(fx)]
     if not parsed:
         return None
 
@@ -1576,18 +1803,75 @@ def hasp_underbilled_per_contract(qty, hasp_price, hasp_invoice_amount, contract
     cp = to_num(contract_price)
     if pd.isna(cp):
         return False
-    price_short = False
     hp = to_num(hasp_price)
-    if not pd.isna(hp):
-        cp_norm = normalize_like_hasp(float(cp), hp)
-        price_short = (cp_norm is not None) and (float(cp_norm) - float(hp)) > PRICE_TOL
-    q = to_num(qty)
-    amt = to_num(hasp_invoice_amount)
-    amount_short = (
-        (not pd.isna(q)) and (not pd.isna(amt))
-        and ((float(q) * float(cp)) - float(amt)) > AMOUNT_TOL
-    )
+    price_short = num_gt(normalize_like_hasp(cp, hp), hp, PRICE_TOL)
+    amount_short = num_gt(to_num(qty) * cp, hasp_invoice_amount, AMOUNT_TOL)
     return price_short or amount_short
+
+
+def effective_price_short(qty, hasp_invoice_amount, contract_price) -> bool:
+    """True when the HASP invoiced amount divided by qty falls below the
+    contract price by more than PRICE_TOL (effective-price underbilling).
+    Missing values or a non-positive qty -> False."""
+    q = to_num(qty)
+    if pd.isna(q) or q <= 0:
+        return False
+    return num_gt(contract_price, to_num(hasp_invoice_amount) / q, PRICE_TOL)
+
+
+def sap_net_prices(row: pd.Series) -> list:
+    """The row's normalized ME2N net prices; [] when me2n was not loaded."""
+    prices = row.get("SAP Net Price List")
+    return prices if isinstance(prices, list) else []
+
+
+def hasp_payment_status(total, hasp_amount) -> str:
+    """Classify the HASP amount behind a clearing number against what the
+    invoice should have been paid:
+      'return' — negative amount: goods/credit flowed back, not a payment
+      'zero'   — missing or ~zero amount: nothing was actually paid
+      'short'  — positive but does not cover the invoice total
+      'paid'   — positive and covers (or matches) the invoice total
+    """
+    amt = to_num(hasp_amount)
+    if num_lt(amt, 0, AMOUNT_TOL):
+        return "return"
+    if pd.isna(amt) or abs(amt) <= AMOUNT_TOL:
+        return "zero"
+    if num_gt(total, amt, AMOUNT_TOL):
+        return "short"
+    return "paid"
+
+
+def paid_category_for_clearing(total, hasp_amount) -> Tuple[str, str]:
+    """Category + reason suffix for a matched row whose HASP lines carry a
+    clearing number. A clearing number alone is not proof of payment: H12
+    (paid) requires a real positive HASP amount covering the invoice total;
+    negative amounts are returns, zero/short payments need review."""
+    status = hasp_payment_status(total, hasp_amount)
+    if status == "paid":
+        return CAT_H12_PAID_NOT_OFFSET, " HASP shows clearing/payment details, but client did not offset."
+    if status == "return":
+        return CAT_H11_OVERPAYMENT, (
+            " HASP shows a negative amount — a return/credit, not a payment — despite the clearing number."
+        )
+    if status == "short":
+        return CAT_H20_REVIEW_NEEDED, (
+            f" HASP shows a clearing number but the paid amount ({format_currency(to_num(hasp_amount))}) "
+            "does not cover the invoice total; not confirmed paid."
+        )
+    return CAT_H20_REVIEW_NEEDED, (
+        " HASP shows a clearing number but no positive paid amount; not confirmed paid."
+    )
+
+
+def route_paid_or_pending(reason: str, total, match: MatchResult) -> Tuple[str, str]:
+    """Route a row whose qty/price story is resolved to the payment branches:
+    paid_category_for_clearing when HASP shows a clearing number, else H13."""
+    if has_clearing_number(match.hasp_clearing_numbers):
+        cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
+        return cat, reason + suffix
+    return CAT_H13_PAYMENT_PENDING, reason + " No clearing number pulled from HASP."
 
 
 def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
@@ -1602,12 +1886,22 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     Notable refinements:
       - Qty mismatch where HASP exceeds the invoice only via later receipt
         dates routes to paid/pending (aggregation artifact), not H05.
+      - Qty mismatch where sibling client rows on the same PO/part jointly
+        match the HASP qty and total (order split across invoices) routes
+        to paid/pending, not H05.
+      - ERS also fires when the HASP unit price agrees with the contract
+        but the HASP invoiced amount divided by qty falls below it
+        (effective-price underbilling).
       - ERS is suppressed (-> paid/pending) when the PO net price matches
         the contract AND HASP billing is consistent with the contract.
       - Text contract prices (NOVATED/RFQ): price disagreement -> H20 review;
         agreement -> proceed as if priced correctly.
       - Without a contract, price mismatches use HASP as the benchmark
         (invoice above HASP -> H04; HASP above invoice -> H11 additional).
+      - A clearing number alone never proves payment: H12 also requires a
+        positive HASP amount covering the invoice total. Negative HASP
+        amounts are returns/credits (-> H11 review); zero/short paid
+        amounts go to H20 review instead of PAID.
     """
     total = row["Total Invoice"]
     ar_bal = row["AR Balance"]
@@ -1627,10 +1921,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     # A negative invoice total or AR balance means money is flowing the
     # wrong way; flag for overpayment review before any other rule runs.
     # ------------------------
-    if (
-        (not pd.isna(total) and total < 0)
-        or (not pd.isna(ar_bal) and ar_bal < 0)
-    ):
+    if num_lt(total, 0, 0) or num_lt(ar_bal, 0, 0):
         return CAT_H11_OVERPAYMENT, "Negative amount / balance or invoice naming suggests credit memo."
 
     # ------------------------
@@ -1652,6 +1943,31 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         return CAT_H18_SUMMARY_PO, "me2n shows multiple lines (>2) with no material; true blanket/summary PO."
 
     # ------------------------
+    # H11 (Review) — negative HASP amount on the matched lines.
+    # Money flowed back to the vendor: a return/credit, not a payment, so
+    # the row must never be labeled PAID even when a clearing number exists.
+    # ------------------------
+    if match.found and num_lt(match.hasp_invoice_amount, 0, AMOUNT_TOL):
+        return CAT_H11_OVERPAYMENT, (
+            "HASP shows a negative amount for the matched lines — a return/credit, not a payment"
+            + (" — despite the clearing number." if has_clearing else ".")
+        )
+
+    # ------------------------
+    # H20 — fully returned / canceled shipment. Reversal lines (POSITIVE
+    # quantity, NEGATIVE invoice amount) deduct from the running received
+    # qty; partial returns simply net into the totals and flow through the
+    # normal rules. But when the matched reference's netted qty is zero the
+    # whole shipment came back — review, never a payment label.
+    # ------------------------
+    if match.found and str(match.hasp_reversal_refs or "").strip():
+        return CAT_H20_REVIEW_NEEDED, (
+            f"Shipment under reference {format_id_list(match.hasp_reversal_refs)} was fully "
+            "returned/canceled: reversal lines (positive qty, negative invoice amount) net "
+            "its received quantity to zero."
+        )
+
+    # ------------------------
     # H05 — quantity mismatch.
     # Checked BEFORE the POD branch on purpose: a partial delivery shows up
     # as HASP qty != invoice qty and must be flagged as an incorrect
@@ -1660,59 +1976,91 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     # date exceeds the invoice qty, the excess is a later shipment that got
     # aggregated into the same PO/part — treat the invoice as received and
     # route to the payment branches instead.
+    # EXCEPTION: when sibling client rows on the same PO/part jointly account
+    # for the HASP qty and total (order split across invoices), route to the
+    # payment branches instead.
     # ------------------------
     if match.found and match.qty_match is False:
-        inv_qty = to_num(row.get("Qty"))
-        hasp_qty = to_num(match.hasp_qty_total)
-        max_same_date_qty = to_num(match.hasp_max_same_date_qty)
-        overdelivered = (
-            (not pd.isna(inv_qty)) and (not pd.isna(hasp_qty))
-            and (float(hasp_qty) - float(inv_qty)) > QTY_TOL
-        )
-        same_date_over = (
-            (not pd.isna(inv_qty)) and (not pd.isna(max_same_date_qty))
-            and (float(max_same_date_qty) - float(inv_qty)) > QTY_TOL
-        )
-        if overdelivered and not same_date_over:
-            reason = (
-                "HASP qty exceeds invoice qty only because receipts on later dates were "
-                "aggregated into the PO; no single receipt date exceeds the invoice qty."
+        # EXCEPTION (split order): the same order is sometimes split across
+        # multiple client rows (same PO + part, different amounts) that tie to
+        # one HASP order under one reference number. Each row alone fails the
+        # qty comparison, but when the siblings' COMBINED qty and total match
+        # the HASP group, the qty is split — not incorrect. PO+Part matches
+        # only: PO-only would compare per-part TX sums to whole-PO totals.
+        dup_rows = to_num(row.get("Duplicate PO Rows"))
+        dup_qty = to_num(row.get("Duplicate PO Combined Qty"))
+        dup_total = to_num(row.get("Duplicate PO Combined Total"))
+        if (
+            match.match_type == MATCH_PO_PART
+            and num_gt(dup_rows, 1, 0)
+            and num_equal(dup_qty, match.hasp_qty_total, QTY_TOL)
+            and num_equal(dup_total, match.hasp_invoice_amount, AMOUNT_TOL)
+        ):
+            # Route on the COMBINED total so short-payment detection runs
+            # against the whole order.
+            return route_paid_or_pending(
+                f"Invoice is one of {int(dup_rows)} client rows on this PO/part; their combined qty "
+                f"({format_qty(dup_qty)}) and combined total ({format_currency(dup_total)}) match the "
+                "HASP order — the order was split across multiple client invoices, qty is not incorrect.",
+                dup_total, match,
             )
-            if has_clearing:
-                return CAT_H12_PAID_NOT_OFFSET, reason + " HASP shows clearing/payment details, but BDSI did not offset."
-            return CAT_H13_PAYMENT_PENDING, reason + " No clearing number pulled from HASP."
+        # EXCEPTION (late receipts): HASP exceeding the invoice qty only via
+        # later receipt dates means a subsequent shipment was aggregated into
+        # the same PO/part — treat the invoice itself as received.
+        if num_gt(match.hasp_qty_total, row.get("Qty"), QTY_TOL) and not num_gt(
+            match.hasp_max_same_date_qty, row.get("Qty"), QTY_TOL
+        ):
+            return route_paid_or_pending(
+                "HASP qty exceeds invoice qty only because receipts on later dates were "
+                "aggregated into the PO; no single receipt date exceeds the invoice qty.",
+                total, match,
+            )
         # Underdelivery, same-date over-receipt, or missing data
-        return CAT_H05_INCORRECT_QTY, "Qty does not line up between BDSI data and HASP/SAP."
+        return CAT_H05_INCORRECT_QTY, "Qty does not line up between client data and HASP/SAP."
 
     # ------------------------
     # H07 / H16 / H22 — SAP delivery & invoicing state.
     # Only entered when the SAP ordered qty (PO+Material lines with
     # Document Date >= Invoice Date) equals the invoice qty, i.e. the
     # billing itself is consistent and only SAP follow-up is open.
+    # H07/H16 are skipped when HASP already fully matches (qty, price,
+    # amount): HASP proving receipt and consistent billing outranks open
+    # me2n follow-up state — those rows route to the payment branches.
     # ------------------------
+    hasp_ok = all_core_fields_line_up(row, match)
     if sap_line_match_found and num_equal(sap_ord_qty_match, row.get("Qty"), QTY_TOL):
         # H07 — delivery still open (TBD != 0): goods not fully received,
         # so proof of delivery is what is missing.
-        if (not pd.isna(sap_tbd_qty_match)) and (abs(float(sap_tbd_qty_match)) > QTY_TOL):
+        if (
+            not hasp_ok
+            and (not pd.isna(sap_tbd_qty_match)) and (abs(float(sap_tbd_qty_match)) > QTY_TOL)
+        ):
             return (
                 CAT_H07_POD_REQUESTED,
-                "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty and open delivery (TBD) exists."
+                "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals client qty and open delivery (TBD) exists."
             )
 
         # H16 — goods receipt complete (TBD == 0) but SAP still expects an
         # invoice (TBI != 0): the vendor invoice has not landed in SAP yet.
         tbd_is_zero = pd.isna(sap_tbd_qty_match) or (abs(float(sap_tbd_qty_match)) <= QTY_TOL)
         tbi_not_zero = (not pd.isna(sap_tbi_qty_match)) and (abs(float(sap_tbi_qty_match)) > QTY_TOL)
-        if tbd_is_zero and tbi_not_zero:
+        if not hasp_ok and tbd_is_zero and tbi_not_zero:
             return (
                 CAT_H16_INVOICE_REQUESTED,
-                "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals BDSI qty, GR complete (TBD=0), and 'Still to be invoiced' exists."
+                "ME2N (PO+Material; DocDate ≥ InvoiceDate) shows ordered qty equals client qty, GR complete (TBD=0), and 'Still to be invoiced' exists."
             )
 
         # H22 — line trashed: deletion indicator 'L' marks the SAP line as
         # deleted/credited, so a credit note must be requested instead.
-        if "L" in sap_deletion_indicators:
-            return CAT_H22_CREDIT_NOTE, "SAP deletion indicator 'L' present; request credit note."
+        # NOT when a non-deleted line exists for the material: a deleted
+        # duplicate with a good replacement line is not a credit-note case
+        # (the indicators are aggregated per PO, so 'L' alone can come from
+        # the replaced duplicate).
+        if "L" in sap_deletion_indicators and not is_trueish(row.get("SAP Non-Deleted Material Line Exists")):
+            return CAT_H22_CREDIT_NOTE, (
+                "SAP deletion indicator 'L' present and no non-deleted SAP line exists "
+                "for the material; request credit note."
+            )
 
     # ------------------------
     # Pricing branches (H21 / H11 additional / H04) and payment branches
@@ -1738,10 +2086,7 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
         # low-looking HASP unit price is a scale/format artifact — those
         # rows are paid/pending, not ERS. Genuine underbilling (price or
         # amount short per contract) stays ERS.
-        sap_net_prices = row.get("SAP Net Price List")
-        if not isinstance(sap_net_prices, list):
-            sap_net_prices = []
-        sap_net_matches_contract = contract_price_matches(to_num(contract_by_date), sap_net_prices) is True
+        sap_net_matches_contract = contract_price_matches(to_num(contract_by_date), sap_net_prices(row)) is True
         ers_is_artifact = sap_net_matches_contract and not hasp_underbilled_per_contract(
             row.get("Qty"), hasp_price, row.get("HASP Invoice Amount"), contract_by_date
         )
@@ -1750,27 +2095,34 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
             "contract; the unit-price difference is a scale/format artifact, not an ERS underbilling."
         )
 
-        # --- H21 vs H11 based on contract-by-date vs HASP unit price ---
-        if on_contract and pd.notna(hasp_price) and pd.notna(contract_by_date):
-            # H21 — contract price > HASP unit price: HASP was billed below
-            # contract (vendor underbilled), so an ERS adjustment is due.
-            if (float(contract_by_date) - float(hasp_price)) > PRICE_TOL:
-                if ers_is_artifact:
-                    if has_clearing:
-                        return CAT_H12_PAID_NOT_OFFSET, ers_artifact_reason + " HASP shows clearing/payment details, but BDSI did not offset."
-                    return CAT_H13_PAYMENT_PENDING, ers_artifact_reason + " No clearing number pulled from HASP."
-                return (
-                    CAT_H21_ERS_ADJUSTMENT,
-                    f"Contract price ({contract_by_date:,.2f}) is higher than HASP unit price ({hasp_price:,.2f}); ERS adjustment needed."
-                )
+        # H21 — contract price > HASP unit price: HASP was billed below
+        # contract (vendor underbilled), so an ERS adjustment is due.
+        if on_contract and num_gt(contract_by_date, hasp_price, PRICE_TOL):
+            if ers_is_artifact:
+                return route_paid_or_pending(ers_artifact_reason, total, match)
+            return (
+                CAT_H21_ERS_ADJUSTMENT,
+                f"Contract price ({contract_by_date:,.2f}) is higher than HASP unit price ({hasp_price:,.2f}); ERS adjustment needed."
+            )
         # H11 (Additional) — HASP unit price > contract price: HASP was
         # billed above contract (vendor overbilled), review for overpayment.
-        # Note: runs even when on_contract is False; NaN comparisons are
-        # False, so rows without both prices fall through.
-        if (float(hasp_price) - float(contract_by_date)) > PRICE_TOL:
+        # Runs even when on_contract is False (num_gt is False on NaN, so
+        # rows without both prices fall through).
+        if num_gt(hasp_price, contract_by_date, PRICE_TOL):
             return (
                 CAT_H11_OVERPAYMENT_ADDL,
                 f"HASP unit price ({hasp_price:,.2f}) exceeds contract price ({contract_by_date:,.2f}); Review Overpayment."
+            )
+
+        # H21 — effective-price underbilling: the HASP unit-price field
+        # agrees with the contract, but the HASP invoiced amount divided by
+        # qty is below the contract price — the buyer is still set to
+        # underpay, so an ERS adjustment is due.
+        if on_contract and effective_price_short(row.get("Qty"), row.get("HASP Invoice Amount"), contract_by_date):
+            return CAT_H21_ERS_ADJUSTMENT, (
+                f"HASP invoiced amount ({format_currency(to_num(row.get('HASP Invoice Amount')))}) divided by qty "
+                f"({format_qty(row.get('Qty'))}) is below the contract price ({format_currency(to_num(contract_by_date))}); "
+                "ERS adjustment needed."
             )
 
         # --- Legacy mismatch check (only when price_match is False) ---
@@ -1787,67 +2139,97 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
             if match.match_type == MATCH_PO_ONLY and hasp_distinct_parts != 1:
                 effective_contract_price = np.nan
 
-            # Decide ERS vs Incorrect Price using Invoice vs Contract
-            if pd.notna(inv_price) and pd.notna(effective_contract_price):
-                # H21 — invoice price below contract: vendor underbilled,
-                # ERS adjustment needed (unless the PO/HASP are already
-                # consistent with the contract — artifact, not ERS).
-                if (float(effective_contract_price) - float(inv_price)) > PRICE_TOL:
-                    if ers_is_artifact:
-                        if has_clearing:
-                            return CAT_H12_PAID_NOT_OFFSET, ers_artifact_reason + " HASP shows clearing/payment details, but BDSI did not offset."
-                        return CAT_H13_PAYMENT_PENDING, ers_artifact_reason + " No clearing number pulled from HASP."
+            # Invoice price below contract: when HASP is ALSO below the
+            # contract the vendor underbilled -> ERS adjustment (this catches
+            # contracts that only exceed HASP after SAP price-unit
+            # normalization; raw contract > HASP returns H21 above). When
+            # HASP sits at/above the contract, only the transaction price
+            # disagrees with the contract -> incorrect price on the invoice.
+            if num_gt(effective_contract_price, inv_price, PRICE_TOL):
+                if ers_is_artifact:
+                    return route_paid_or_pending(ers_artifact_reason, total, match)
+                if num_gt(effective_contract_price, hasp_price, PRICE_TOL):
                     return (
                         CAT_H21_ERS_ADJUSTMENT,
                         "Invoice unit price is below the contract price; ERS adjustment needed (vendor underbilled vs contract)."
                     )
-                # H04 — invoice price above contract: vendor overbilled,
-                # pricing is incorrect on the vendor side.
-                if (float(inv_price) - float(effective_contract_price)) > PRICE_TOL:
-                    return (
-                        CAT_H04_INCORRECT_PRICE,
-                        "Invoice unit price exceeds the contract price; pricing incorrect on vendor side."
-                    )
+                return (
+                    CAT_H04_INCORRECT_PRICE,
+                    "Invoice unit price is below the contract price while HASP is at the contract; "
+                    "pricing incorrect on the transaction side."
+                )
+            # H04 — invoice price above contract: vendor overbilled,
+            # pricing is incorrect on the vendor side.
+            if num_gt(inv_price, effective_contract_price, PRICE_TOL):
+                return (
+                    CAT_H04_INCORRECT_PRICE,
+                    "Invoice unit price exceeds the contract price; pricing incorrect on vendor side."
+                )
 
-        # Contract price is text like NOVATED/RFQ (under negotiation): when
-        # the invoice price does not agree with HASP, flag for more review;
-        # when the prices agree, proceed normally assuming the price is right.
+        # Contract price is text like NOVATED/RFQ (under negotiation): there
+        # is no usable contract price, so a row is never rejected on
+        # contract grounds. Pricing that agrees on both sides — directly or
+        # after normalizing SAP price-unit scale, and a missing side never
+        # counted as disagreement — proceeds normally; only a genuine
+        # invoice-vs-HASP price disagreement goes to review.
         contract_status_text = norm_text(row.get("Contract Price Status (by Invoice Date)", ""))
         if contract_status_text and pd.isna(to_num(contract_by_date)):
             if match.price_match is False:
-                return CAT_H20_HONEYWELL_ACTION, (
-                    f"Latest contract price is '{contract_status_text}' (not a number); "
-                    "invoice price does not agree with HASP — needs more review."
+                inv_price_n = to_num(row.get("Unit Price"))
+                hasp_price_n = to_num(hasp_price)
+                both_present = not pd.isna(inv_price_n) and not pd.isna(hasp_price_n)
+                scale_agrees = both_present and num_equal(
+                    normalize_like_hasp(inv_price_n, hasp_price_n), hasp_price_n, PRICE_TOL
                 )
+                if both_present and not scale_agrees:
+                    return CAT_H20_REVIEW_NEEDED, (
+                        f"Latest contract price is '{contract_status_text}' (not a number); "
+                        "invoice price does not agree with HASP — needs more review."
+                    )
+                if scale_agrees and (
+                    num_equal(total, match.hasp_invoice_amount, AMOUNT_TOL)
+                    or pd.isna(to_num(total)) or pd.isna(to_num(match.hasp_invoice_amount))
+                ):
+                    return route_paid_or_pending(
+                        f"Contract price is '{contract_status_text}' (not a number); invoice and HASP "
+                        "prices agree after price-unit normalization — treating the price as right.",
+                        total, match,
+                    )
+                # One price missing (or the amount unresolved): not a
+                # contract rejection — fall through so the catch-all (and
+                # its ME2N fallback) decides whether review is necessary.
             # Prices agree: fall through and treat the price as right.
 
         # No contract reference: use HASP as the price benchmark.
         # Invoice above HASP -> vendor overbilled (H04); HASP above invoice
-        # -> Honeywell would overpay vs the invoice (H11 additional review).
+        # -> the buyer would overpay vs the invoice (H11 additional review).
         if (match.price_match is False) and not on_contract:
-            inv_price_fb = to_num(row.get("Unit Price"))
-            hasp_price_fb = to_num(hasp_price)
-            if (not pd.isna(inv_price_fb)) and (not pd.isna(hasp_price_fb)):
-                if (float(inv_price_fb) - float(hasp_price_fb)) > PRICE_TOL:
-                    return (
-                        CAT_H04_INCORRECT_PRICE,
-                        "Invoice unit price exceeds HASP unit price; no contract price on file to arbitrate."
-                    )
-                if (float(hasp_price_fb) - float(inv_price_fb)) > PRICE_TOL:
-                    return (
-                        CAT_H11_OVERPAYMENT_ADDL,
-                        "HASP unit price exceeds invoice unit price; no contract price on file — review for overpayment."
-                    )
+            if num_gt(row.get("Unit Price"), hasp_price, PRICE_TOL):
+                return (
+                    CAT_H04_INCORRECT_PRICE,
+                    "Invoice unit price exceeds HASP unit price; no contract price on file to arbitrate."
+                )
+            if num_gt(hasp_price, row.get("Unit Price"), PRICE_TOL):
+                return (
+                    CAT_H11_OVERPAYMENT_ADDL,
+                    "HASP unit price exceeds invoice unit price; no contract price on file — review for overpayment."
+                )
 
         # H12 / H13 — payment branches. Qty, price (directly or via
         # contract), and amount all line up; the only question left is
         # whether HASP already shows a clearing number.
         if all_core_fields_line_up(row, match):
             if has_clearing:
-                # H12 — paid per HASP, but BDSI never offset the payment.
-                return CAT_H12_PAID_NOT_OFFSET, (
-                    "All information lines up and HASP shows clearing/payment details, but BDSI did not offset."
-                )
+                # H12 — paid per HASP, but client never offset the payment.
+                # Only when HASP shows a real positive payment covering the
+                # invoice total; a clearing number over a missing/zero/short
+                # amount is not proof of payment.
+                cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
+                if cat == CAT_H12_PAID_NOT_OFFSET:
+                    return cat, (
+                        "All information lines up and HASP shows clearing/payment details, but client did not offset."
+                    )
+                return cat, suffix.strip()
             else:
                 # H13 — clean invoice simply awaiting payment.
                 return CAT_H13_PAYMENT_PENDING, (
@@ -1857,8 +2239,28 @@ def categorize_row(row: pd.Series, match: MatchResult) -> Tuple[str, str]:
     # ------------------------
     # H20 — final catch-all: no rule above applied confidently, so the row
     # needs manual review (the comment summarizes invoice vs HASP values).
+    # When a clearing number exists but the paid amount is zero/short, say
+    # so explicitly — these rows must not be mistaken for paid.
     # ------------------------
-    return CAT_H20_HONEYWELL_ACTION, f"Could not assign confidently with current rules. {match.details}"
+    base_reason = f"Could not assign confidently with current rules. {match.details}"
+    if match.found and has_clearing:
+        cat, suffix = paid_category_for_clearing(total, match.hasp_invoice_amount)
+        if cat != CAT_H12_PAID_NOT_OFFSET:
+            return cat, base_reason + suffix
+    # HASP alone could not decide — let SAP me2n state arbitrate before
+    # sending the row to manual review: open delivery on the material means
+    # a POD is what's missing; delivery complete but 'Still to be invoiced'
+    # open means the invoice never landed in SAP.
+    if sap_line_match_found:
+        if (not pd.isna(sap_tbd_qty_match)) and (abs(float(sap_tbd_qty_match)) > QTY_TOL):
+            return CAT_H07_POD_REQUESTED, base_reason + (
+                " ME2N shows open delivery (TBD != 0) for the material — POD required."
+            )
+        if (not pd.isna(sap_tbi_qty_match)) and (abs(float(sap_tbi_qty_match)) > QTY_TOL):
+            return CAT_H16_INVOICE_REQUESTED, base_reason + (
+                " ME2N shows delivery complete but 'Still to be invoiced' open — invoice missing in SAP."
+            )
+    return CAT_H20_REVIEW_NEEDED, base_reason
 
 # =============================================================================
 # OUTPUT COMMENT BUILDERS
@@ -1905,7 +2307,14 @@ def build_h13_pending_comment(row: pd.Series) -> str:
     planned_value = row.get("HASP Est. Paymt. Dates", row.get("Est. Paymt. Date"))
     planned_dt = pd.to_datetime(planned_value, errors="coerce")
     receipt_dt = pd.to_datetime(row.get("HASP Receipt Date"), errors="coerce")
-    planned_text = planned_dt.strftime("%m/%d/%y") if pd.notna(planned_dt) else "UNKNOWN DATE"
+    if pd.notna(planned_dt):
+        planned_text = planned_dt.strftime("%m/%d/%y")
+    else:
+        # A shipment received/paid across several dates arrives as an
+        # already-formatted ' & '-joined list (join_unique_dates), which a
+        # single-date parse rejects — show the list, not UNKNOWN DATE.
+        planned_str = "" if pd.isna(planned_value) else str(planned_value).strip()
+        planned_text = planned_str if planned_str else "UNKNOWN DATE"
     receipt_text = receipt_dt.strftime("%m/%d/%y") if pd.notna(receipt_dt) else "UNKNOWN DATE"
     ref_text = format_id_list(row.get("HASP Reference Numbers", "")) or "UNKNOWN REFERENCE"
     return (
@@ -1959,6 +2368,14 @@ def build_output_comment(category: str, row: pd.Series, reason: str = "") -> str
             f"still to be delivered in SAP; awaiting proof of delivery."
         )
     if category == CAT_H11_OVERPAYMENT:
+        hasp_amt = to_num(row.get("HASP Invoice Amount"))
+        client_negative = num_lt(row.get("Total Invoice"), 0, 0) or num_lt(row.get("AR Balance"), 0, 0)
+        # Negative on the HASP side (client amounts fine): a vendor return.
+        if not client_negative and num_lt(hasp_amt, 0, 0):
+            return (
+                f"{TODAY_MMDD}: RETURN. PO {po} HASP amount {format_currency(hasp_amt)} is negative — "
+                f"a return/credit, not a payment; do not treat as paid."
+            )
         total = currency_or_unknown(row.get("Total Invoice"))
         ar = currency_or_unknown(row.get("AR Balance"))
         return (
@@ -1991,29 +2408,35 @@ def build_output_comment(category: str, row: pd.Series, reason: str = "") -> str
         # Two cases: if the ME2N net price already matches the contract price
         # the PO is priced correctly and the adjustment can proceed; if not,
         # the buyer must update the PO price first.
-        sap_net_prices = row.get("SAP Net Price List")
-        if not isinstance(sap_net_prices, list):
-            sap_net_prices = []
+        net_prices = sap_net_prices(row)
         contract_value = to_num(row.get("Contract Price (by Invoice Date)"))
-        net_matches_contract = contract_price_matches(contract_value, sap_net_prices)
-        net_text = " & ".join(format_currency(p) for p in sap_net_prices) or "UNKNOWN"
+        net_matches_contract = contract_price_matches(contract_value, net_prices)
+        net_text = " & ".join(format_currency(p) for p in net_prices) or "UNKNOWN"
+        # Effective-price underbilling: the unit prices alone can look fine,
+        # so call out when the HASP invoiced amount falls below qty x contract.
+        amount_short_clause = ""
+        if effective_price_short(row.get("Qty"), row.get("HASP Invoice Amount"), contract_value):
+            amount_short_clause = (
+                f"; HASP invoiced amount {format_currency(to_num(row.get('HASP Invoice Amount')))} is below qty x contract "
+                f"({format_qty(row.get('Qty'))} x {format_currency(contract_value)})"
+            )
         if net_matches_contract is True:
             return (
                 f"{TODAY_MMDD}: ERS ADJUSTMENT READY. PO {po} ME2N net price {net_text} "
                 f"matches contract price {contract_price}; ready for ERS adjustment "
-                f"(HASP unit price {hasp_price}, invoice price {inv_price})."
+                f"(HASP unit price {hasp_price}, invoice price {inv_price}){amount_short_clause}."
             )
         if net_matches_contract is False:
             return (
                 f"{TODAY_MMDD}: ERS ADJUSTMENT - PRICE UPDATE NEEDED. PO {po} ME2N net price {net_text} "
                 f"does not match contract price {contract_price}; buyer needs to update the PO price "
-                f"before the ERS adjustment (HASP unit price {hasp_price}, invoice price {inv_price})."
+                f"before the ERS adjustment (HASP unit price {hasp_price}, invoice price {inv_price}){amount_short_clause}."
             )
         # No ME2N net price available to verify PO pricing
         return (
             f"{TODAY_MMDD}: ERS ADJUSTMENT. PO {po} contract price {contract_price} "
             f"vs HASP unit price {hasp_price} and invoice price {inv_price}; ERS adjustment needed; "
-            f"ME2N net price unavailable to confirm PO pricing."
+            f"ME2N net price unavailable to confirm PO pricing{amount_short_clause}."
         )
     if category == CAT_H22_CREDIT_NOTE:
         indicators = str(row.get("SAP Deletion Indicators", "") or "").strip() or "L"
@@ -2096,9 +2519,16 @@ def build_sap_fields(row: pd.Series,
 
     # Per-line ME2N aggregation: match by PO+Material and Document Date >= Invoice Date
     match_df = pd.DataFrame()
+    good_material_line = False
     if po_left10 and part_norm and po_left10 in me2n_rows_by_po:
         sub = me2n_rows_by_po[po_left10]
         mat_ok = sub["Material_part_norm"].astype(str).eq(str(part_norm))
+        # A non-deleted line for the material counts regardless of document
+        # date: a good replacement line means the deleted duplicate must not
+        # drive a credit-note categorization.
+        good_material_line = bool(
+            (sub.loc[mat_ok, "Deletion Indicator_norm"].fillna("").astype(str).str.strip() == "").any()
+        )
         if pd.notna(invoice_dt):
             date_ok = sub["Document Date"] >= invoice_dt
         else:
@@ -2118,6 +2548,7 @@ def build_sap_fields(row: pd.Series,
         "SAP Release Indicators": sap_row.get("sap_release_indicators", ""),
         "SAP Release Strategies": sap_row.get("sap_release_strategies", ""),
         "SAP Deletion Indicators": sap_row.get("sap_deletion_indicators", ""),
+        "SAP Non-Deleted Material Line Exists": good_material_line,
         "SAP Line Count": sap_row.get("sap_line_count", np.nan),
         "SAP Distinct Material Count": sap_row.get("sap_distinct_material_count", np.nan),
         "SAP PO Found (left10)": sap_po_found_left10,
@@ -2151,6 +2582,10 @@ def match_result_from_output_row(row: pd.Series) -> MatchResult:
         hasp_payment_amounts=(
             "" if pd.isna(row.get("HASP Payment Amounts", ""))
             else str(row.get("HASP Payment Amounts", ""))
+        ),
+        hasp_reversal_refs=(
+            "" if pd.isna(row.get("HASP Reversal References", ""))
+            else str(row.get("HASP Reversal References", ""))
         ),
         hasp_paid_dates=row.get("HASP Paid Dates", ""),
         hasp_est_payment_dates=row.get("HASP Est. Paymt. Dates", ""),
@@ -2187,24 +2622,18 @@ def process_workbook(input_file: str,
     hasp = load_hasp_sheet(xl, hasp_sheet)
 
     # me2n can be a separate workbook, or a sheet named 'me2n' in the input
-    me2n_df = None
-    me2n_loaded = False
-    if me2n_file:
-        me2n_df = load_me2n_sheet(me2n_file, me2n_sheet)
-        me2n_loaded = me2n_df is not None and not me2n_df.empty
-    elif "me2n" in xl.sheet_names:
-        me2n_df = load_me2n_sheet(input_file, "me2n")
-        me2n_loaded = me2n_df is not None and not me2n_df.empty
+    if not me2n_file and "me2n" in xl.sheet_names:
+        me2n_file, me2n_sheet = input_file, "me2n"
+    me2n_df = load_me2n_sheet(me2n_file, me2n_sheet) if me2n_file else None
+    me2n_loaded = me2n_df is not None and not me2n_df.empty
 
     # FBL1N (vendor line items) can be a separate workbook, or a sheet named
     # 'FBL1N' (any capitalization) in the input workbook
-    fbl1n_df = None
-    if fbl1n_file:
-        fbl1n_df = load_fbl1n_sheet(fbl1n_file, fbl1n_sheet)
-    else:
+    if not fbl1n_file:
         embedded_fbl1n = next((s for s in xl.sheet_names if s.strip().upper() == "FBL1N"), None)
         if embedded_fbl1n:
-            fbl1n_df = load_fbl1n_sheet(input_file, embedded_fbl1n)
+            fbl1n_file, fbl1n_sheet = input_file, embedded_fbl1n
+    fbl1n_df = load_fbl1n_sheet(fbl1n_file, fbl1n_sheet) if fbl1n_file else None
     fbl1n_loaded = fbl1n_df is not None and not fbl1n_df.empty
     fbl1n_index = prepare_fbl1n_index(fbl1n_df) if fbl1n_loaded else {}
 
@@ -2212,23 +2641,21 @@ def process_workbook(input_file: str,
 
     # --- Build indexes ---
     contract_idx = prepare_contract_indexes(contract_df)
-    indexes = prepare_hasp_indexes(hasp)
+    indexes = prepare_hasp_indexes(hasp, relevant_pos=set(tx["PO_norm"].dropna()))
     me2n_idx = prepare_me2n_indexes(me2n_df) if me2n_loaded else None
 
-    sap_po_set = set(me2n_idx["PO_norm"]) if (me2n_idx is not None and not me2n_idx.empty) else set()
-    me2n_by_po = {}
-    if me2n_idx is not None and not me2n_idx.empty:
-        me2n_by_po = {r["PO_norm"]: r for _, r in me2n_idx.iterrows()}
-
-    me2n_rows_by_po = {}
-    if me2n_df is not None and not me2n_df.empty:
-        for po_key, sub in me2n_df.groupby("PO_norm"):
-            me2n_rows_by_po[po_key] = sub
+    has_me2n_idx = me2n_idx is not None and not me2n_idx.empty
+    sap_po_set = set(me2n_idx["PO_norm"]) if has_me2n_idx else set()
+    me2n_by_po = {r["PO_norm"]: r for _, r in me2n_idx.iterrows()} if has_me2n_idx else {}
+    me2n_rows_by_po = dict(iter(me2n_df.groupby("PO_norm"))) if me2n_loaded else {}
 
     # --- Match each transaction to HASP and attach SAP fields ---
     results = []
     for _, row in tx.iterrows():
         match = match_transaction(row, indexes)
+
+        row_inv_dt = pd.to_datetime(row.get("Invoice Date"), errors="coerce")
+        row_receipt_dt = pd.to_datetime(match.hasp_receipt_date, errors="coerce") if match.found else pd.NaT
 
         output_row = row.to_dict()
         output_row.update({
@@ -2242,6 +2669,7 @@ def process_workbook(input_file: str,
             "Matched HASP Normalized POs": match.matched_hasp_norm_pos,
             "HASP Reference Numbers": match.hasp_reference_numbers,
             "HASP Payment Amounts": match.hasp_payment_amounts,
+            "HASP Reversal References": match.hasp_reversal_refs,
             "HASP Paid Dates": match.hasp_paid_dates,
             "HASP Est. Paymt. Dates": match.hasp_est_payment_dates,
             "HASP Clearing Numbers": match.hasp_clearing_numbers,
@@ -2259,6 +2687,21 @@ def process_workbook(input_file: str,
             "HASP Part Norm": match.hasp_part_norm,
             "HASP Part Raw Text": match.hasp_part_raw_text,
             "HASP Max Same-Date Qty": match.hasp_max_same_date_qty,
+            "Multiple References Same GR Date": match.hasp_multi_ref_same_gr_date,
+            # True part difference only: a PO-only fallback with a part on
+            # both sides means the input part is not among the PO's HASP
+            # parts (PO+Part matches are equal by construction; a blank part
+            # on either side is missing, not different).
+            "Part Number Mismatch (HASP vs Client)": bool(
+                match.match_type == MATCH_PO_ONLY
+                and str(row.get("Part_norm") or "").strip()
+                and match.hasp_distinct_part_count > 0
+            ),
+            # The matched goods receipt predates the invoice (delivered
+            # before invoiced); informational, the categories still apply.
+            "Delivered Before Invoiced": bool(
+                pd.notna(row_receipt_dt) and pd.notna(row_inv_dt) and row_receipt_dt < row_inv_dt
+            ),
         })
         output_row.update(build_sap_fields(row, sap_po_set, me2n_by_po, me2n_rows_by_po))
         output_row.update(build_fbl1n_fields(row.get("InvoiceKey_norm", ""), fbl1n_index))
@@ -2268,18 +2711,13 @@ def process_workbook(input_file: str,
     result_df = enrich_with_contract_pricing(result_df, contract_idx)
 
     # --- Categorize and build output comments ---
-    categories = []
-    reasons = []
-    comments = []
+    categories, reasons, comments = [], [], []
     for _, row in result_df.iterrows():
-        match = match_result_from_output_row(row)
-        category, reason = categorize_row(row, match)
+        category, reason = categorize_row(row, match_result_from_output_row(row))
         categories.append(category)
         reasons.append(reason)
         comments.append(build_output_comment(category, row, reason))
-    result_df["Category"] = categories
-    result_df["Reason"] = reasons
-    result_df["Output Comment"] = comments
+    result_df["Category"], result_df["Reason"], result_df["Output Comment"] = categories, reasons, comments
 
     # --- Summaries ---
     category_summary = (

@@ -1,6 +1,6 @@
 # Transaction Categorization
 
-Categorizes BDSI transaction lines against HASP, SAP me2n, contract pricing,
+Categorizes client transaction lines against HASP, SAP me2n, contract pricing,
 and FBL1N payment data, then writes a multi-sheet Excel workbook with a
 category (H04–H22), reason, and dated comment for every line.
 
