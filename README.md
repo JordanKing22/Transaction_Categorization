@@ -74,6 +74,20 @@ python categorize_transactions.py INPUT.xlsx \
 | `Run_Summary` | Run metrics (rows processed, lookups, category counts) |
 | `*_Normalized` | The cleaned input data as the script saw it (for auditing) |
 
+## Synthetic data
+
+```bash
+python generate_synthetic_data.py --rows 2000 --seed 42 --out synthetic_data.xlsx
+python categorize_transactions.py synthetic_data.xlsx
+```
+
+Writes one workbook with `Transactions`, `HASP`, and `me2n` sheets of the
+requested size (2,000 rows each by default). Rows are built from scenario
+families — paid and pending matches, quantity and price disagreements, open
+deliveries, credit notes, blanket POs, reversals, split orders, embedded fees,
+plus PO/part formatting noise — so a run over the output exercises every
+category except `H21` (which needs a contract pricing file).
+
 ## Tests
 
 ```bash
